@@ -11,9 +11,9 @@ Three main modes. Choose one per invocation:
    updates and updates available for download. Neither downloads update payloads,
    installs updates, or reboots.
 
-2. INSTALL: install pending updates. This is the default mode.
-   With no mode option, installs eligible updates already downloaded.
-   -Download scans online, downloads missing updates, and then installs them.
+2. INSTALL: use -Install to install pending updates already downloaded.
+   Add -Download to scan online, download missing updates, and then install them.
+   For compatibility, -Download and -Reboot imply -Install.
    -Reboot, -RebootAnyway, and -RebootAt control whether and when to reboot.
    -InstallOptional <UpdateID> installs one optional update by ID.
 
@@ -22,6 +22,7 @@ Three main modes. Choose one per invocation:
    failed attempts. It does not list pending updates, download, install, or reboot.
 
 -ListRecentLogs and -AbortReboot are separate log and reboot-management commands.
+With no arguments, the script prints a short usage message and exits.
 Detailed arguments and usage examples follow.
 
 .PARAMETER Status
@@ -33,11 +34,18 @@ Both modes include optional and interactive updates, excluding installed or
 hidden updates. Output objects contain Downloaded, KB, Title, and UpdateID.
 Cannot be combined with installation, reboot, history, or log options.
 
+.PARAMETER Install
+Install eligible pending updates already downloaded. Add -Download to download
+missing updates first. -Download and -Reboot imply -Install for compatibility;
+-RebootAnyway, -RebootAt, and internal continuation runs also select installation.
+With no installation request, the script prints usage and exits.
+
 .PARAMETER Download
-Perform online scan and download applicable updates that are not yet downloaded, then proceed to install everything downloaded.
+Implies -Install. Perform online scan and download applicable updates that are not yet downloaded, then proceed to install everything downloaded.
 
 .PARAMETER Reboot
-After installation, reboot only if updates require it (or regardless if -RebootAnyway is also used).
+Implies -Install. After installation, reboot only if updates require it
+(or regardless if -RebootAnyway is also used).
 
 .PARAMETER RebootAt
 Implies -Reboot. After installation, schedules one reboot at the next matching
@@ -107,21 +115,29 @@ Used only with -ListRecentLogs. If specified, returns all log files that can be 
 
 .EXAMPLE
 # Install any already downloaded updates and reboot if needed:
-.\WindowsUpdatesHelper.ps1 -Reboot
+.\WindowsUpdatesHelper.ps1 -Install -Reboot
 
 .EXAMPLE
 # Download, Install and if needed reboot:
+.\WindowsUpdatesHelper.ps1 -Install -Download -Reboot
+
+.EXAMPLE
+# Compatibility: -Download and -Reboot imply -Install:
 .\WindowsUpdatesHelper.ps1 -Download -Reboot
 
 .EXAMPLE
+# Compatibility: -Download alone downloads and installs:
+.\WindowsUpdatesHelper.ps1 -Download
+
+.EXAMPLE
 # Download, Install and reboot regardless of whether updates require it:
-.\WindowsUpdatesHelper.ps1 -Download -Reboot -RebootAnyway
+.\WindowsUpdatesHelper.ps1 -Install -Download -Reboot -RebootAnyway
 
 .EXAMPLE
-.\WindowsUpdatesHelper.ps1 -Download -RebootAt "06:14"
+.\WindowsUpdatesHelper.ps1 -Install -Download -RebootAt "06:14"
 
 .EXAMPLE
-.\WindowsUpdatesHelper.ps1 -Download -RebootAt "06:14 and WeekDay=Sunday and MonthDay>14"
+.\WindowsUpdatesHelper.ps1 -Install -Download -RebootAt "06:14 and WeekDay=Sunday and MonthDay>14"
 
 .EXAMPLE
 # Show latest Windows Update history entries:
@@ -143,10 +159,10 @@ The fastest way to bring a new installation up-to-date:
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Unrestricted -Force
 $p="C:\it\bin";mkdir $p -force >$null
 $f="WindowsUpdatesHelper.ps1";iwr -useb https://wiki.enlogic.gr/pub/KnowledgeBase/PublicFiles/$f -OutFile $p\$f
-& C:\it\bin\WindowsUpdatesHelper.ps1 -Download -Reboot 
+& C:\it\bin\WindowsUpdatesHelper.ps1 -Install -Download -Reboot
 
 # 2nd Run (REPEAT UNTIL YOU GET 0 Updates Found)
-& c:\it\bin\WindowsUpdatesHelper.ps1 -Download -Reboot -Interactive 
+& c:\it\bin\WindowsUpdatesHelper.ps1 -Install -Download -Reboot -Interactive
 # It will also install updates that MAY ask you to accept EULAs or make choices
 ```
 .EXAMPLE
@@ -236,6 +252,7 @@ Access is denied. (Exception from HRESULT: 0x80070005 (E_ACCESSDENIED))
 #>
 [CmdletBinding(PositionalBinding=$false, DefaultParameterSetName='Install')]
 param(
+    [Parameter(ParameterSetName='Install')][switch]$Install,
     [Parameter(ParameterSetName='Install')][switch]$Download,
     [Parameter(ParameterSetName='Install')][switch]$Reboot,
     [Parameter(ParameterSetName='Install')][switch]$RebootAnyway,
@@ -2328,6 +2345,27 @@ function Invoke-InstallPhase {
 #       Function(s) that implememt the NORMAL mode of operation
 #       (where we install updates)
 # -------------------------------------------------------------------------------------------------
+
+# Installation requires an explicit request or a compatible installation switch.
+if ($PSCmdlet.ParameterSetName -eq 'Install' -and -not (
+    $Install -or $Download -or $Reboot -or $RebootAnyway -or
+    $PSBoundParameters.ContainsKey('RebootAt') -or $XXX_ResumeAfterReboot -or
+    $XXX_RebootAtUntil -ne [datetimeoffset]::MinValue
+)) {
+    Write-Host @'
+WindowsUpdatesHelper.ps1 - choose one mode:
+  STATUS   -Status Offline   List downloaded pending updates from cached information.
+           -Status Online    Scan online and list all pending updates.
+  INSTALL  -Install          Install updates already downloaded.
+           -Install -Download -Reboot   Download, install, and reboot if needed.
+  HISTORY  -ShowHistory      List past update operations and results.
+
+-Download and -Reboot imply -Install for compatibility.
+Status and history do not download update payloads, install updates, or reboot.
+For full help: Get-Help .\WindowsUpdatesHelper.ps1 -Full
+'@
+    return
+}
 
 # Status must exit before logging, task cleanup, or any update/reboot operations.
 if ($PSCmdlet.ParameterSetName -eq 'Status') {

@@ -50,6 +50,9 @@ $statusTestState.Messages = @()
 $statusTestState.Searches = @()
 $statusTestState.SearchFailure = $false
 $statusTestState.ResultCode = 2
+$usage = @(& $scriptPath)
+Assert-True ($usage.Count -eq 0 -and $statusTestState.ComCalls -eq 0 -and $statusTestState.SideEffects -eq 0) 'No arguments must print usage without touching Windows Update or the system.'
+Assert-True (($statusTestState.Messages -join "`n") -match 'STATUS[\s\S]*INSTALL[\s\S]*HISTORY') 'Usage must explain all three modes.'
 $statusTestState.Updates = @(
     [pscustomobject]@{ IsDownloaded = $true; KBArticleIDs = @('123', '456'); Title = 'Downloaded update'; Identity = [pscustomobject]@{ UpdateID = 'downloaded' } },
     [pscustomobject]@{ IsDownloaded = $false; KBArticleIDs = @('789'); Title = 'Available update'; Identity = [pscustomobject]@{ UpdateID = 'available' } },
@@ -99,7 +102,7 @@ $statusTestState.SearchFailure = $false
 
 $before = $statusTestState.ComCalls
 Assert-Throws { & $scriptPath -Status invalid }
-foreach ($option in @('Download', 'Reboot', 'RebootAnyway', 'Interactive', 'AbortReboot', 'ShowHistory', 'ListRecentLogs', 'XXX_RebootNow', 'XXX_ResumeAfterReboot', 'XXX_ContinueAfterReboot')) {
+foreach ($option in @('Install', 'Download', 'Reboot', 'RebootAnyway', 'Interactive', 'AbortReboot', 'ShowHistory', 'ListRecentLogs', 'XXX_RebootNow', 'XXX_ResumeAfterReboot', 'XXX_ContinueAfterReboot')) {
     $arguments = @{ Status = 'Online' }
     $arguments[$option] = $true
     Assert-Throws { & $scriptPath @arguments }
