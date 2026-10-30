@@ -330,11 +330,15 @@ function New-ScheduledTaskForPSScript {
         if ($null -eq $argument) {
           $escapedArgs += '$null'
         }
+        # Parameter names must remain source tokens to bind as named arguments.
+        elseif ($argument -match '^-[\p{L}_?][\p{L}\p{Nd}_?-]*\z') {
+          $escapedArgs += $argument
+        }
         else {
           $escapedArgs += "'" + $argument.Replace("'", "''") + "'"
         }
       }
-      $argLiteral = '@(' + ($escapedArgs -join ',') + ')'
+      $argLiteral = $escapedArgs -join ' '
       $code = "& '$escapedScript' $argLiteral"
     }
     elseif ($RawArgumentsAvoidMe) {

@@ -170,8 +170,10 @@ Scheduled task name. If omitted, a name is derived from the script file
 name.
 
 .PARAMETER ScriptArguments
-Argument values passed to the script. Provide either -ScriptArguments or
--RawArgumentsAvoidMe, not both.
+Command-line tokens passed to the script. Standalone -Name tokens are
+parameter names or switches; other tokens are literal argument values.
+For example: @('-Download', '-RebootAt', '06:14 and WeekDay=Sunday').
+Provide either -ScriptArguments or -RawArgumentsAvoidMe, not both.
 
 Elements MAY be $null. How the script receives $null depends on the
 invocation mode chosen by the function.
@@ -289,9 +291,11 @@ boundaries).
       $escapedArgs = @()
       foreach ($a in $ScriptArguments) {
         if ($null -eq $a) { $escapedArgs += '$null' }
+        # Parameter names must remain source tokens to bind as named arguments.
+        elseif ($a -match '^-[\p{L}_?][\p{L}\p{Nd}_?-]*\z') { $escapedArgs += $a }
         else { $escapedArgs += "'" + $a.Replace("'", "''") + "'" }
       }
-      $argLiteral = '@(' + ($escapedArgs -join ',') + ')'
+      $argLiteral = $escapedArgs -join ' '
       $code = "& '$escapedScript' $argLiteral"
     }
     elseif ($RawArgumentsAvoidMe) {

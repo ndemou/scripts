@@ -370,7 +370,7 @@
               <p class="script-details-text">.PARAMETER Day<br>One or more weekdays. Required for Weekly.</p>
               <p class="script-details-text">.PARAMETER TaskPath<br>Scheduled task folder path in Task Scheduler (for example &#x27;\enLogic\&#x27;).<br>Defaults to &#x27;\enLogic\&#x27;.</p>
               <p class="script-details-text">.PARAMETER TaskName<br>Scheduled task name. If omitted, a name is derived from the script file<br>name.</p>
-              <p class="script-details-text">.PARAMETER ScriptArguments<br>Argument values passed to the script. Provide either -ScriptArguments or<br>-RawArgumentsAvoidMe, not both.</p>
+              <p class="script-details-text">.PARAMETER ScriptArguments<br>Command-line tokens passed to the script. Standalone -Name tokens are<br>parameter names or switches; other tokens are literal argument values.<br>For example: @(&#x27;-Download&#x27;, &#x27;-RebootAt&#x27;, &#x27;06:14 and WeekDay=Sunday&#x27;).<br>Provide either -ScriptArguments or -RawArgumentsAvoidMe, not both.</p>
               <p class="script-details-text">Elements MAY be $null. How the script receives $null depends on the<br>invocation mode chosen by the function.</p>
               <p class="script-details-text">.PARAMETER RawArgumentsAvoidMe<br>A raw argument string appended to the invocation. Intended for advanced<br>cases. Provide either -ScriptArguments or -RawArgumentsAvoidMe, not both.</p>
               <p class="script-details-text">.PARAMETER ExecutionTimeLimit<br>Maximum runtime allowed for each task invocation. Defaults to 2 hours.</p>
@@ -882,7 +882,7 @@
       Source repository:
       <a href="https://github.com/ndemou/scripts">github.com/ndemou/scripts</a>
     </p>
-    <p class="footer">Last updated at 2026-10-25 10:17 UTC</p>
+    <p class="footer">Last updated at 2026-10-30 09:13 UTC</p>
   </main>
   <script>
     document.addEventListener("click", async (event) => {
