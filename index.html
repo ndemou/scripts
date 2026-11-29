@@ -829,11 +829,11 @@
         <details class="script-details">
           <summary>Read more</summary>
           <p class="script-details-text">Three main modes. Choose one per invocation:</p>
-          <p class="script-details-text">1. STATUS: view pending updates without changing them.<br>-Status Offline lists only updates already downloaded, using cached information.<br>-Status Online scans the configured update source and lists both downloaded<br>updates and updates available for download. Neither downloads update payloads,<br>installs updates, or reboots.</p>
+          <p class="script-details-text">1. STATUS: view update health and pending updates without changing them.<br>-Status defaults to Online.<br>-Status Offline lists only updates already downloaded, using cached information.<br>-Status Online scans the configured update source and lists both downloaded<br>updates and updates available for download. Neither downloads update payloads,<br>installs updates, or reboots.</p>
           <p class="script-details-text">2. INSTALL: use -Install to install pending updates already downloaded.<br>Add -Download to scan online, download missing updates, and then install them.<br>For compatibility, -Download and -Reboot imply -Install.<br>-Reboot, -RebootAnyway, and -RebootAt control whether and when to reboot.<br>-InstallOptional &lt;UpdateID&gt; installs one optional update by ID.</p>
           <p class="script-details-text">3. HISTORY: view past update activity.<br>-ShowHistory lists recorded update operations and their results, including<br>failed attempts. It does not list pending updates, download, install, or reboot.</p>
           <p class="script-details-text">-ListRecentLogs and -AbortReboot are separate log and reboot-management commands.<br>With no arguments, the script prints a short usage message and exits.<br>Detailed arguments and usage examples follow.</p>
-          <p class="script-details-text">.PARAMETER Status<br>List pending updates and exit. Offline uses cached update information and lists<br>only updates already downloaded. Online scans the configured Windows Update<br>source (including WSUS when configured) and lists downloaded and undownloaded<br>updates. The online scan retrieves metadata, not update payloads.<br>Both modes include optional and interactive updates, excluding installed or<br>hidden updates. Output objects contain Downloaded, KB, Title, and UpdateID.<br>Cannot be combined with installation, reboot, history, or log options.</p>
+          <p class="script-details-text">.PARAMETER Status<br>Show reboot, installation history, and pending update information.<br>Status includes the active OS build, matching installed CBS cumulative package,<br>and the last cumulative installation attempt tracked by this Helper.<br>Status defaults to Online, which also checks Microsoft&#x27;s monthly security baseline.<br>Offline uses cached update information and lists<br>only updates already downloaded. Online scans the configured Windows Update<br>source (including WSUS when configured) and lists downloaded and undownloaded<br>updates. The online scan retrieves metadata, not update payloads.<br>Both modes include optional and interactive updates, excluding installed or<br>hidden updates. Output objects contain Downloaded, KB, Title, and UpdateID.<br>Cannot be combined with installation, reboot, history, or log options.</p>
           <p class="script-details-text">.PARAMETER Install<br>Install eligible pending updates already downloaded. Add -Download to download<br>missing updates first. -Download and -Reboot imply -Install for compatibility;<br>-RebootAnyway, -RebootAt, and internal continuation runs also select installation.<br>With no installation request, the script prints usage and exits.</p>
           <p class="script-details-text">.PARAMETER Download<br>Implies -Install. Perform online scan and download applicable updates that are not yet downloaded, then proceed to install everything downloaded.</p>
           <p class="script-details-text">.PARAMETER Reboot<br>Implies -Install. After installation, reboot only if updates require it<br>(or regardless if -RebootAnyway is also used).</p>
@@ -882,7 +882,7 @@
       Source repository:
       <a href="https://github.com/ndemou/scripts">github.com/ndemou/scripts</a>
     </p>
-    <p class="footer">Last updated at 2026-10-30 09:13 UTC</p>
+    <p class="footer">Last updated at 2026-11-29 10:26 UTC</p>
   </main>
   <script>
     document.addEventListener("click", async (event) => {

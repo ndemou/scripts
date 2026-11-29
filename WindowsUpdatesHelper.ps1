@@ -5,7 +5,8 @@ Lists pending Windows Updates, installs updates, or shows update history using t
 .DESCRIPTION
 Three main modes. Choose one per invocation:
 
-1. STATUS: view pending updates without changing them.
+1. STATUS: view update health and pending updates without changing them.
+   -Status defaults to Online.
    -Status Offline lists only updates already downloaded, using cached information.
    -Status Online scans the configured update source and lists both downloaded
    updates and updates available for download. Neither downloads update payloads,
@@ -26,7 +27,11 @@ With no arguments, the script prints a short usage message and exits.
 Detailed arguments and usage examples follow.
 
 .PARAMETER Status
-List pending updates and exit. Offline uses cached update information and lists
+Show reboot, installation history, and pending update information.
+Status includes the active OS build, matching installed CBS cumulative package,
+and the last cumulative installation attempt tracked by this Helper.
+Status defaults to Online, which also checks Microsoft's monthly security baseline.
+Offline uses cached update information and lists
 only updates already downloaded. Online scans the configured Windows Update
 source (including WSUS when configured) and lists downloaded and undownloaded
 updates. The online scan retrieves metadata, not update payloads.
@@ -261,7 +266,10 @@ param(
     [Parameter(ParameterSetName='Install')][Alias('CanRequestUserInput')][switch]$Interactive,
     [Parameter(ParameterSetName='Install')][switch]$XXX_ResumeAfterReboot,
 
-    [Parameter(ParameterSetName='Status', Mandatory=$true)][ValidateSet('Offline','Online')][string]$Status,
+    [Parameter(ParameterSetName='VerifyCumulative', Mandatory=$true)][switch]$XXX_VerifyCumulativeAfterReboot,
+
+    [Parameter(ParameterSetName='Status', Mandatory=$true)][switch]$Status,
+    [Parameter(ParameterSetName='Status', Position=0)][ValidateSet('Offline','Online')][string]$StatusMode = 'Online',
 
     [Parameter(ParameterSetName='History', Mandatory=$true)][switch]$ShowHistory,
     [Parameter(ParameterSetName='History')][int]$MaxResults = 30,
@@ -300,6 +308,368 @@ function Test-IsSystemAccount {
   return $false
 }
 
+function Test-WuSecurityOrCriticalUpdate($Update) {
+    foreach ($category in $Update.Categories) {
+        if ($category.CategoryID -in @('0fa1201d-4330-4fa8-8ae9-b877473b6441', 'e6cf1350-c01b-414d-a61f-263d14d133b4')) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Write-WuHiddenSecurityUpdates($Searcher) {
+    try {
+        $result = $Searcher.Search("IsInstalled=0 and IsHidden=1 and Type='Software'")
+        if ([int]$result.ResultCode -ne 2) {
+            Write-Warning "Hidden security/critical update check incomplete ($(Get-DescrFromResultCode $result.ResultCode), ResultCode $($result.ResultCode))."
+            return
+        }
+        foreach ($update in $result.Updates) {
+            if (Test-WuSecurityOrCriticalUpdate $update) {
+                Write-Warning "Hidden, uninstalled security or critical update: $($update.Title)"
+            }
+        }
+    } catch {
+        Write-Warning "Hidden security/critical update check failed: $($_.Exception.Message)"
+    }
+}
+
+$script:WuCumulativeVerificationKey = 'HKLM:\SOFTWARE\WindowsUpdatesHelper-CumulativeVerification'
+$script:WuCumulativeVerificationTask = 'WindowsUpdateHelper-VerifyCumulativeAfterReboot'
+
+function Get-WuCumulativeSystem {
+    $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+    $boot = (Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop).LastBootUpTime
+    [pscustomobject]@{
+        Supported = ($os.CurrentBuildNumber -eq '20348' -and $os.InstallationType -like 'Server*' -and
+            $os.EditionID -notmatch 'Azure|Turbine|Hotpatch' -and $env:PROCESSOR_ARCHITECTURE -eq 'AMD64')
+        Build = "$($os.CurrentBuildNumber).$($os.UBR)"
+        BootUtc = $boot.ToUniversalTime().ToString('o')
+    }
+}
+
+function Get-WuServer2022CumulativeReleases([string]$Html) {
+    foreach ($row in [regex]::Matches($Html, '(?is)<tr\b[^>]*>(.*?)</tr>')) {
+        $cells = @([regex]::Matches($row.Groups[1].Value, '(?is)<td\b[^>]*>(.*?)</td>') | ForEach-Object {
+            [Net.WebUtility]::HtmlDecode(($_.Groups[1].Value -replace '<[^>]+>', '')).Trim()
+        })
+        if ($cells.Count -ne 5 -or $cells[0] -ne 'LTSC' -or $cells[1] -notmatch '^\d{4}-\d{2}\s+(?:[A-Z]|OOB)$' -or
+            $cells[3] -notmatch '^20348\.\d+$' -or $cells[4] -notmatch '^KB\d+$') { continue }
+        [pscustomobject]@{ KB = $cells[4]; Build = $cells[3] }
+    }
+}
+
+function Get-WuCumulativeAttempts($Updates) {
+    $candidates = @($Updates | Where-Object {
+        $_.Title -match '\bCumulative Update for (?:Microsoft server operating system version 21H2|Windows Server 2022)\b'
+    })
+    if ($candidates.Count -eq 0) { return }
+    try {
+        $system = Get-WuCumulativeSystem
+        if (-not $system.Supported) { return }
+    } catch {
+        Write-Warning "Cumulative verification could not record the starting build and boot time. $($_.Exception.Message)"
+        return
+    }
+
+    $releases = @()
+    try {
+        $uri = 'https://learn.microsoft.com/en-us/windows/release-health/windows-server-release-info'
+        $response = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop
+        $releases = @(Get-WuServer2022CumulativeReleases -Html $response.Content)
+        if ($releases.Count -eq 0) { throw 'No Server 2022 LTSC cumulative builds were found in Microsoft release history.' }
+    } catch {
+        Write-Warning "Cumulative verification cannot resolve the expected build from Microsoft release history. $($_.Exception.Message)"
+    }
+
+    foreach ($update in $candidates) {
+        $kbs = @($update.KBArticleIDs | ForEach-Object { "KB$_" })
+        $identified = @($releases | Where-Object { $_.KB -in $kbs } | Sort-Object KB, Build -Unique)
+        $expected = if ($identified.Count -eq 1) { $identified[0].Build } else { $null }
+        [pscustomobject]@{
+            RecordId = 'Attempt_' + [guid]::NewGuid().ToString('N')
+            StartedUtc = [datetime]::UtcNow.ToString('o')
+            KB = if ($identified.Count -eq 1) { $identified[0].KB } elseif ($kbs.Count) { $kbs -join ', ' } else { 'Unknown KB' }
+            UpdateId = [string]$update.Identity.UpdateID
+            Revision = [string]$update.Identity.RevisionNumber
+            BeforeBuild = $system.Build
+            BeforeBootUtc = $system.BootUtc
+            ExpectedBuild = $expected
+            WuaResult = $null
+            WuaHResult = $null
+            RequiresReboot = $false
+            State = 'AwaitingVerification'
+            Explanation = 'Waiting for build and CBS verification.'
+            CheckedUtc = $null
+            ObservedBuild = $null
+            ObservedBootUtc = $null
+            CbsEvidence = $null
+        }
+    }
+}
+
+function Read-WuCumulativeAttempts {
+    if (-not (Test-Path -LiteralPath $script:WuCumulativeVerificationKey)) { return }
+    $key = Get-ItemProperty -LiteralPath $script:WuCumulativeVerificationKey -ErrorAction Stop
+    foreach ($entry in $key.PSObject.Properties | Where-Object Name -match '^Attempt_[a-f0-9]{32}$') {
+        try { ConvertFrom-Json -InputObject $entry.Value -ErrorAction Stop }
+        catch { Write-Warning "A cumulative verification record ($($entry.Name)) could not be read. $($_.Exception.Message)" }
+    }
+}
+
+function Save-WuCumulativeAttempt($Attempt) {
+    if (-not (Test-Path -LiteralPath $script:WuCumulativeVerificationKey)) {
+        $null = New-Item -Path $script:WuCumulativeVerificationKey -Force -ErrorAction Stop
+    }
+    $json = ConvertTo-Json -InputObject $Attempt -Depth 3 -Compress
+    $null = New-ItemProperty -LiteralPath $script:WuCumulativeVerificationKey -Name $Attempt.RecordId -Value $json -PropertyType String -Force -ErrorAction Stop
+}
+
+function Register-WuCumulativeVerificationTask([string]$ScriptPath) {
+    if (Get-ScheduledTask -TaskPath '\' -TaskName $script:WuCumulativeVerificationTask -ErrorAction SilentlyContinue) { return }
+    if (-not $ScriptPath -or -not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) { throw 'The Helper script path is unavailable.' }
+    $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $argsText = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -XXX_VerifyCumulativeAfterReboot' -f $ScriptPath
+    $action = New-ScheduledTaskAction -Execute $exe -Argument $argsText
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 8)
+    $null = Register-ScheduledTask -TaskPath '\' -TaskName $script:WuCumulativeVerificationTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings -ErrorAction Stop
+}
+
+function Get-WuCbsCumulativePackages {
+    foreach ($package in Get-WindowsPackage -Online -ErrorAction Stop) {
+        if ($package.PackageName -match '^Package_for_RollupFix~[^~]+~amd64~~(?<Build>20348\.\d+)\.\d+\.\d+$') {
+            [pscustomobject]@{ Build = $Matches.Build; State = [string]$package.PackageState; Name = $package.PackageName }
+        }
+    }
+}
+
+function Set-WuCumulativeEvidence($Attempt, $System, [array]$Packages, [string]$InventoryError) {
+    $Attempt.CheckedUtc = [datetime]::UtcNow.ToString('o')
+    $Attempt.ObservedBuild = $System.Build
+    $Attempt.ObservedBootUtc = $System.BootUtc
+    $matching = @($Packages | Where-Object { $_.Build -eq $Attempt.ExpectedBuild })
+    $active = $Packages | Where-Object { $_.Build -eq $System.Build -and $_.State -eq 'Installed' } | Select-Object -First 1
+    $Attempt.CbsEvidence = if ($matching.Count) {
+        ($matching | ForEach-Object { "$($_.State) ($($_.Name))" }) -join '; '
+    } elseif ($InventoryError) { 'CBS inventory unavailable.' } else { 'Expected cumulative package absent from CBS.' }
+
+    if (-not $Attempt.ExpectedBuild) {
+        $Attempt.State = 'Unverified'
+        $Attempt.Explanation = 'The update could not be mapped to an exact OS build using Microsoft release history.'
+    } elseif ($InventoryError) {
+        $Attempt.State = 'AwaitingVerification'
+        $Attempt.Explanation = "CBS inventory could not be read. $InventoryError"
+    } elseif (-not $System.Supported) {
+        $Attempt.State = 'Unverified'
+        $Attempt.Explanation = 'The running OS is outside the supported Server 2022 x64 LTSC servicing branch.'
+    } elseif ($active -and $System.Build -eq $Attempt.ExpectedBuild) {
+        $Attempt.State = 'VerifiedInstalled'
+        $Attempt.Explanation = 'The expected build is active and its matching cumulative CBS package is Installed.'
+    } elseif ($active -and [version]$System.Build -gt [version]$Attempt.ExpectedBuild) {
+        $Attempt.State = 'CoveredByNewerCumulative'
+        $Attempt.Explanation = "The active build belongs to a newer installed Server 2022 LTSC cumulative package ($($active.Name)). The requested security level is covered."
+    } elseif ($matching | Where-Object State -eq 'InstallPending') {
+        $Attempt.State = 'AwaitingVerification'
+        $Attempt.Explanation = 'CBS still reports InstallPending and the active build is not confirmed.'
+    } else {
+        $Attempt.State = 'Unverified'
+        $Attempt.Explanation = 'The running build and installed CBS cumulative package do not confirm the expected update.'
+    }
+}
+
+function Write-WuCumulativeAttemptStatus($Attempt) {
+    Write-Host "  Tracked cumulative attempt  $($Attempt.KB) ($($Attempt.State))"
+    Write-Host "    Attempt started (UTC)      $($Attempt.StartedUtc)"
+    Write-Host "    Windows Update Agent      $($Attempt.WuaResult), HRESULT $($Attempt.WuaHResult), reboot required $($Attempt.RequiresReboot)"
+    Write-Host "    Build before install       $($Attempt.BeforeBuild)"
+    Write-Host "    Boot before install (UTC) $($Attempt.BeforeBootUtc)"
+    $expected = if ($Attempt.ExpectedBuild) { $Attempt.ExpectedBuild } else { 'Unavailable from Microsoft release history' }
+    Write-Host "    Expected active build     $expected"
+    if ($Attempt.CheckedUtc) {
+        Write-Host "    Verification time (UTC)   $($Attempt.CheckedUtc)"
+        Write-Host "    Build at verification     $($Attempt.ObservedBuild)"
+        Write-Host "    Boot at verification (UTC) $($Attempt.ObservedBootUtc)"
+        Write-Host "    CBS at verification       $($Attempt.CbsEvidence)"
+    }
+    Write-Host "    Verification explanation  $($Attempt.Explanation)"
+}
+
+function Invoke-WuCumulativeVerification([switch]$WaitForServicing) {
+    $mutex = [Threading.Mutex]::new($false, 'Global\WindowsUpdateHelper-CumulativeVerification')
+    $owns = $false
+    try {
+        try { $owns = $mutex.WaitOne([TimeSpan]::FromMinutes(4)) }
+        catch [Threading.AbandonedMutexException] { $owns = $true }
+        if (-not $owns) { Write-Warning 'Another process is still verifying cumulative updates.'; return }
+
+        $pending = @(Read-WuCumulativeAttempts | Where-Object State -in @('AwaitingReboot','AwaitingVerification'))
+        if ($pending.Count -eq 0) { return }
+        $system = Get-WuCumulativeSystem
+        $ready = @($pending | Where-Object { -not $_.RequiresReboot -or $_.BeforeBootUtc -ne $system.BootUtc })
+        if ($ready.Count -eq 0) { return }
+
+        $tries = if ($WaitForServicing) { 5 } else { 1 }
+        for ($i = 1; $i -le $tries; $i++) {
+            $packages = @()
+            $inventoryError = $null
+            try { $packages = @(Get-WuCbsCumulativePackages) }
+            catch { $inventoryError = $_.Exception.Message }
+            foreach ($attempt in $ready) {
+                Set-WuCumulativeEvidence $attempt $system $packages $inventoryError
+            }
+            $unconfirmed = @($ready | Where-Object { $_.ExpectedBuild -and $_.State -in @('Unverified','AwaitingVerification') })
+            if ($unconfirmed.Count -eq 0 -or $i -eq $tries) { break }
+            Start-Sleep -Seconds 15
+            $system = Get-WuCumulativeSystem
+        }
+        foreach ($attempt in $ready) {
+            Save-WuCumulativeAttempt $attempt
+            Write-WuCumulativeAttemptStatus $attempt
+        }
+    } finally {
+        if ($owns) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+function Complete-WuCumulativeAttempts {
+    param([array]$Attempts,[array]$WuaResults,[bool]$WuaReboot,[string]$ScriptPath)
+
+    $saved = @()
+    foreach ($attempt in $Attempts) {
+        $result = $WuaResults | Where-Object UpdateID -eq $attempt.UpdateId | Select-Object -First 1
+        if (-not $result) { continue }
+        $attempt.WuaResult = $result.ResultCode
+        $attempt.WuaHResult = $result.HResult
+        if ($result.ResultCode -notin 'Succeeded','SucceededWithErrors') {
+            $attempt.State = 'WuaFailed'
+            $attempt.Explanation = 'WUA did not report successful installation for this attempt.'
+            try {
+                Save-WuCumulativeAttempt $attempt
+                Write-WuCumulativeAttemptStatus $attempt
+            } catch { Write-Warning "Cumulative verification could not save the attempt for $($attempt.KB). $($_.Exception.Message)" }
+            continue
+        }
+        $attempt.RequiresReboot = $WuaReboot -or $result.RebootRequired -or (Test-RebootPending)
+        if ($attempt.RequiresReboot) {
+            $attempt.State = 'AwaitingReboot'
+            $attempt.Explanation = 'WUA reported an installation result and a reboot is required. The Helper will verify the build and CBS after the next reboot.'
+        }
+        try {
+            Save-WuCumulativeAttempt $attempt
+            $saved += $attempt
+            Write-WuCumulativeAttemptStatus $attempt
+        } catch { Write-Warning "Cumulative verification could not save the attempt for $($attempt.KB). $($_.Exception.Message)" }
+    }
+    if ($saved.Count -gt 0) {
+        try { Register-WuCumulativeVerificationTask $ScriptPath }
+        catch { Write-Warning "Cumulative verification could not register its startup task. $($_.Exception.Message)" }
+        if ($saved | Where-Object { -not $_.RequiresReboot }) {
+            try { Invoke-WuCumulativeVerification }
+            catch { Write-Warning "Cumulative verification could not finish this run. $($_.Exception.Message)" }
+        }
+    }
+}
+
+function Show-WuCumulativeVerificationStatus {
+    Write-Host '  OS cumulative update verification'
+    try {
+        $system = Get-WuCumulativeSystem
+        Write-Host "    Current active build      $($system.Build)"
+        if ($system.Supported) {
+            $package = Get-WuCbsCumulativePackages | Where-Object { $_.Build -eq $system.Build -and $_.State -eq 'Installed' } | Select-Object -First 1
+            if ($package) {
+                Write-Host "    Current CBS package       Installed ($($package.Name))"
+                Write-Host '    Current build verification Verified against the matching installed CBS cumulative package.'
+            } else {
+                Write-Host '    Current CBS package       CBS has no Installed cumulative package matching the active build.'
+                Write-Host '    Current build verification Unverified by CBS.'
+            }
+        } else {
+            Write-Host '    Current build verification Scope is Windows Server 2022 LTSC x64.'
+        }
+    } catch { Write-Host "    Current build verification Unavailable ($($_.Exception.Message))" }
+
+    try {
+        $last = Read-WuCumulativeAttempts | Sort-Object StartedUtc -Descending | Select-Object -First 1
+        if ($last) { Write-WuCumulativeAttemptStatus $last }
+        else { Write-Host '  Tracked cumulative attempt  The Helper has no recorded cumulative install attempt.' }
+    } catch { Write-Warning "Cumulative verification history unavailable. $($_.Exception.Message)" }
+}
+
+function Show-WuStatusSummary {
+    param([string]$Mode, $Searcher)
+
+    $now = Get-Date
+    Write-Host "Windows Update status on $($env:COMPUTERNAME) ($Mode)"
+    try {
+        $boot = (Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop).LastBootUpTime
+        $uptime = $now.ToUniversalTime() - $boot.ToUniversalTime()
+        Write-Host ('  Last reboot                 {0:yyyy-MM-dd HH:mm:ss} ({1}d {2}h ago, local time)' -f $boot, $uptime.Days, $uptime.Hours)
+    } catch {
+        Write-Host "  Last reboot                 Unavailable ($($_.Exception.Message))"
+    }
+    $reboot = if (Test-RebootPending) { 'Yes' } else { 'No' }
+    Write-Host "  Update reboot pending       $reboot"
+    Show-WuCumulativeVerificationStatus
+
+    try {
+        $automaticUpdates = New-Object -ComObject Microsoft.Update.AutoUpdate -ErrorAction Stop
+        $lastSearch = $automaticUpdates.Results.LastSearchSuccessDate
+        $scanText = 'No recorded successful scan'
+        if ($lastSearch) {
+            $scanUtc = [datetime]::SpecifyKind($lastSearch, [DateTimeKind]::Utc)
+            $scanHours = [math]::Floor(($now.ToUniversalTime() - $scanUtc).TotalHours)
+            $scanText = '{0:yyyy-MM-dd HH:mm:ss} ({1}h ago, local time)' -f $scanUtc.ToLocalTime(), $scanHours
+        }
+        Write-Host "  Last successful auto scan   $scanText"
+    } catch {
+        Write-Host "  Last successful auto scan   Unavailable ($($_.Exception.Message))"
+    }
+
+    try {
+        $lastInstall = Get-WindowsUpdateHistory -Searcher $Searcher -MaxResults 1 -SuccessfulInstallOnly -ErrorAction Stop
+        if ($lastInstall) {
+            Write-Host ('  Last WUA-reported install success {0:yyyy-MM-dd HH:mm:ss}  {1}' -f $lastInstall.Date, $lastInstall.Title)
+        } else {
+            Write-Host '  Last WUA-reported install success No matching history entry'
+        }
+    } catch {
+        Write-Host "  Last WUA-reported install success Unavailable ($($_.Exception.Message))"
+    }
+
+    $healthTest = 'C:\it\Get-ComputerHealth\bin\health-tests\HealthTest-WindowsUpdates.ps1'
+    try {
+        . $healthTest
+    } catch {
+        Write-Warning "Installed update age and monthly security baseline unavailable: $($_.Exception.Message)"
+        return
+    }
+
+    $age = Check-UpdateAge -Now $now
+    if ($age.Succeeded) {
+        Write-Host ('  Latest installed CBS update {0:yyyy-MM-dd} ({1} days ago)' -f $age.LastInstallDate, $age.AgeDays)
+    } else {
+        Write-Host "  Latest installed CBS update Unavailable ($($age.Error))"
+    }
+    if ($Mode -eq 'Offline') {
+        Write-Host '  Monthly security baseline   Available with -Status Online'
+        return
+    }
+
+    $baseline = Get-OnlineWindowsSecurityBaseline -Now $now
+    if (-not $baseline.Succeeded) {
+        Write-Host "  Monthly security baseline   Unavailable ($($baseline.Error))"
+    } elseif ($baseline.Updates.Count -gt 0) {
+        $gap = $baseline.Updates[0]
+        Write-Host ('  Monthly security baseline   Behind: installed {0}, latest {1} ({2}), gap since {3:yyyy-MM-dd}' -f $baseline.InstalledBuild, $baseline.LatestBuild, $gap.KB, $gap.PublishedDate)
+    } else {
+        Write-Host ('  Monthly security baseline   Met: installed {0}, published baseline {1} ({2:yyyy-MM-dd})' -f $baseline.InstalledBuild, $baseline.LatestBuild, $baseline.LatestPublishedDate)
+    }
+}
+
 function Get-WuPendingUpdateStatus {
     [CmdletBinding()]
     param([Parameter(Mandatory=$true)][ValidateSet('Offline','Online')][string]$Mode)
@@ -308,16 +678,20 @@ function Get-WuPendingUpdateStatus {
     $searcher = $session.CreateUpdateSearcher()
     $searcher.Online = ($Mode -eq 'Online')
     $searcher.CanAutomaticallyUpgradeService = $false
+    Show-WuStatusSummary -Mode $Mode -Searcher $searcher
+
     $criteria = "(IsInstalled=0 and IsHidden=0 and DeploymentAction='Installation') or (IsInstalled=0 and IsHidden=0 and DeploymentAction='OptionalInstallation')"
     $result = $searcher.Search($criteria)
     if ([int]$result.ResultCode -ne 2) {
-        throw "Windows Update status search did not complete successfully (ResultCode=$($result.ResultCode))."
+        throw "Visible Windows Update status scan incomplete ($(Get-DescrFromResultCode $result.ResultCode), ResultCode $($result.ResultCode))."
     }
     $count = 0
+    $security = 0
     for ($i = 0; $i -lt $result.Updates.Count; $i++) {
         $update = $result.Updates.Item($i)
         if ($Mode -eq 'Offline' -and -not $update.IsDownloaded) { continue }
         $count++
+        if (Test-WuSecurityOrCriticalUpdate $update) { $security++ }
         [pscustomobject]@{
             Downloaded = [bool]$update.IsDownloaded
             KB = (@($update.KBArticleIDs) -join ', ')
@@ -325,7 +699,9 @@ function Get-WuPendingUpdateStatus {
             UpdateID = [string]$update.Identity.UpdateID
         }
     }
-    Write-Host ("Found {0} pending update(s) ({1})." -f $count, $Mode)
+    $scope = if ($Mode -eq 'Offline') { 'downloaded, cached' } else { 'online' }
+    Write-Host "  Visible pending updates     $count ($security security or critical; $scope)"
+    if ($result.Updates.Count -eq 0) { Write-WuHiddenSecurityUpdates $searcher }
 }
 
 function Test-RebootPending {
@@ -928,7 +1304,7 @@ function Invoke-WuApplyRebootPlan {
   Write-Host "  [State ] Windows reboot pending now:      $([bool]$Plan.RebootPendingAtEnd)" -ForegroundColor DarkGray
   Write-Host "  [State ] Installer requested reboot now:  $([bool]$Plan.WuaRequestsReboot)" -ForegroundColor DarkGray
   Write-Host "  [Run   ] Update result objects produced:  $($Plan.AllUpdateResultsCount)" -ForegroundColor Cyan
-  Write-Host "  [Run   ] Installed at least one update:   $([bool]$Plan.InstalledSomething)" -ForegroundColor Cyan
+  Write-Host "  [Run   ] WUA reported at least one install success:   $([bool]$Plan.InstalledSomething)" -ForegroundColor Cyan
   # ---- Script decision (current logic / policy outcome) ----
   Write-Host "  [Decide] Script computed RebootIsNeeded:  $([bool]$Plan.RebootIsNeeded)" -ForegroundColor Cyan
   Write-Host "  [Decide] Script will initiate reboot:     $([bool]$Plan.InitiateReboot)" -ForegroundColor Cyan
@@ -951,7 +1327,7 @@ function Invoke-WuApplyRebootPlan {
     Write-Host "  [Signal] At least one installation reported 'reboot required'."
   }
   if($Plan.InstalledSomething -and $Plan.HasSuccesses){
-    Write-Host "  [Signal] At least one update installed successfully." -ForegroundColor Green
+    Write-Host "  [Signal] WUA reported success for at least one update. See cumulative verification for the final OS installation result." -ForegroundColor Green
   }
   if($Plan.Has80240030){
     Write-Host "  [Signal] At least one update failed with 0x80240030 (reboot typically required before more installs can continue)." -ForegroundColor Yellow
@@ -1045,7 +1421,8 @@ function Get-WindowsUpdateHistory {
     [int]$LastDays,
     [switch]$IncludeAV,
     [int]$MaxScanEntries = 10000,
-    [object]$Searcher
+    [object]$Searcher,
+    [switch]$SuccessfulInstallOnly
   )
 
   function _OpText([int]$op) {
@@ -1092,6 +1469,9 @@ function Get-WindowsUpdateHistory {
       $batch = $batch | Where-Object { $_.Title -notmatch 'KB2267602' }
     }
 
+    if ($SuccessfulInstallOnly) {
+      $batch = $batch | Where-Object { $_.Operation -eq 1 -and $_.ResultCode -eq 2 }
+    }
     foreach ($e in $batch) { [void]$collected.Add($e) }
 
     if ($MaxResults -gt 0 -and $collected.Count -ge $MaxResults) { break }
@@ -1302,6 +1682,9 @@ function Invoke-WuInstallOptionalByUpdateId {
     $installer.AllowSourcePrompts = [bool]$Interactive
 
     Write-Host "$(Get-Date) Installing..."
+    $verificationAttempts = @()
+    try { $verificationAttempts = @(Get-WuCumulativeAttempts -Updates @($uMatch)) }
+    catch { Write-Warning "Cumulative verification could not identify this update. $($_.Exception.Message)" }
     $ir=$installer.Install()
     $one=$ir.GetUpdateResult(0)
 
@@ -1313,7 +1696,16 @@ function Invoke-WuInstallOptionalByUpdateId {
       RebootRequired = [bool]$ir.RebootRequired -or [bool]$one.RebootRequired
     }
 
-    Write-Host "ResultCode = $($obj.ResultCode)($(Get-DescrFromResultCode $obj.ResultCode))"
+    Write-Host "WUA operation result = $($obj.ResultCode)($(Get-DescrFromResultCode $obj.ResultCode))"
+    try {
+        $wuaResult = [pscustomobject]@{
+            UpdateID = $obj.UpdateID
+            ResultCode = Get-DescrFromResultCode $one.ResultCode
+            HResult = $obj.HResult
+            RebootRequired = $obj.RebootRequired
+        }
+        Complete-WuCumulativeAttempts -Attempts $verificationAttempts -WuaResults @($wuaResult) -WuaReboot ([bool]$ir.RebootRequired) -ScriptPath $PSCommandPath
+    } catch { Write-Warning "Cumulative verification could not record this update. $($_.Exception.Message)" }
     Write-Host "HResult    = $($obj.HResult)($(Get-DescrFromHResult $obj.HResult))"
     if($obj.RebootRequired){
       Write-Host "****************************************" -ForegroundColor Magenta
@@ -1849,6 +2241,9 @@ function Invoke-InstallPhase {
             $inst.ForceQuiet = (-not $Interactive)
             $inst.AllowSourcePrompts = [bool]$Interactive
             $inst.Updates = $WuaUpdateCol
+            $verificationAttempts = @()
+            try { $verificationAttempts = @(Get-WuCumulativeAttempts -Updates $WuaUpdateCol) }
+            catch { Write-Warning "Cumulative verification could not identify this batch. $($_.Exception.Message)" }
 
             if(Test-IsSystemAccount){
                 # Blocking call without progress indication (but simple and robust)
@@ -1876,9 +2271,13 @@ function Invoke-InstallPhase {
                     RebootRequired = $ur.RebootRequired
                 }
 
-                Write-Host ("[Install] {0} ID:{1} -> {2} {3}" -f $obj.Title, $obj.UpdateID, $obj.ResultCode, $obj.HResult)
+                Write-Host ("[WUA install result] {0} ID:{1} -> {2} {3}" -f $obj.Title, $obj.UpdateID, $obj.ResultCode, $obj.HResult)
                 $results += $obj
             }
+
+            try {
+                Complete-WuCumulativeAttempts -Attempts $verificationAttempts -WuaResults $results -WuaReboot ([bool]$r.RebootRequired) -ScriptPath $PSCommandPath
+            } catch { Write-Warning "Cumulative verification could not record this batch. $($_.Exception.Message)" }
 
             if (-not $script:AllUpdateResults) { $script:AllUpdateResults = @() }
             $script:AllUpdateResults += $results
@@ -2154,11 +2553,16 @@ function Invoke-InstallPhase {
 
         $searchResults = $Searcher.Search("IsInstalled=0 and IsHidden=0")
 
+        $searchCompleted = [int]$searchResults.ResultCode -eq 2
+        if (-not $searchCompleted) {
+            Write-Warning "Visible Windows Update scan incomplete ($(Get-DescrFromResultCode $searchResults.ResultCode), ResultCode $($searchResults.ResultCode)); returned $($searchResults.Updates.Count) visible update(s)."
+        }
         if ($searchResults.Updates.Count -gt 0) {
-            Write-Host ("$(Get-Date) Found {0} update(s)." -f $($searchResults.Updates.Count)) -ForegroundColor Magenta
+            Write-Host ("$(Get-Date) Found {0} visible update(s)." -f $searchResults.Updates.Count) -ForegroundColor Magenta
             Write-DbgDump -Json -Label "The Updates" -Obj (Get-DbgUpdateSnapshot $searchResults.Updates)
-        } else {
-            Write-Host "$(Get-Date) Found no updates." -ForegroundColor Green
+        } elseif ($searchCompleted) {
+            Write-Host "$(Get-Date) No visible updates offered by Windows Update." -ForegroundColor Green
+            Write-WuHiddenSecurityUpdates $Searcher
         }
         Write-Host ""
         return $searchResults
@@ -2197,6 +2601,11 @@ function Invoke-InstallPhase {
         Write-Host "NOTE: Not doing an online check` and only installing already downloaded updates (Use -Download if you do want downloading and online check)"
     }
 
+
+    if ($XXX_ResumeAfterReboot) {
+        try { Invoke-WuCumulativeVerification -WaitForServicing }
+        catch { Write-Warning "Cumulative verification could not finish after reboot. $($_.Exception.Message)" }
+    }
 
     # Handle "continue-after-reboot" mode
     if($RebootAtUntil -ne [datetimeoffset]::MinValue){
@@ -2346,6 +2755,16 @@ function Invoke-InstallPhase {
 #       (where we install updates)
 # -------------------------------------------------------------------------------------------------
 
+# Verification-only startup path. It does not enter installation or reboot handling.
+if ($PSCmdlet.ParameterSetName -eq 'VerifyCumulative') {
+    Assert-Elevated
+    if (-not (Read-WuCumulativeAttempts | Where-Object State -in @('AwaitingReboot','AwaitingVerification'))) { return }
+    $verificationLog = Start-WuTranscript
+    try { Invoke-WuCumulativeVerification -WaitForServicing }
+    finally { if ($verificationLog.TranscriptEnabled) { Stop-Transcript | Out-Null } }
+    return
+}
+
 # Installation requires an explicit request or a compatible installation switch.
 if ($PSCmdlet.ParameterSetName -eq 'Install' -and -not (
     $Install -or $Download -or $Reboot -or $RebootAnyway -or
@@ -2354,8 +2773,8 @@ if ($PSCmdlet.ParameterSetName -eq 'Install' -and -not (
 )) {
     Write-Host @'
 WindowsUpdatesHelper.ps1 - choose one mode:
-  STATUS   -Status Offline   List downloaded pending updates from cached information.
-           -Status Online    Scan online and list all pending updates.
+  STATUS   -Status           Show update health, cumulative verification, and online scan results.
+           -Status Offline   Show update health using cached update information.
   INSTALL  -Install          Install updates already downloaded.
            -Install -Download -Reboot   Download, install, and reboot if needed.
   HISTORY  -ShowHistory      List past update operations and results.
@@ -2369,7 +2788,7 @@ For full help: Get-Help .\WindowsUpdatesHelper.ps1 -Full
 
 # Status must exit before logging, task cleanup, or any update/reboot operations.
 if ($PSCmdlet.ParameterSetName -eq 'Status') {
-    Get-WuPendingUpdateStatus -Mode $Status
+    Get-WuPendingUpdateStatus -Mode $StatusMode
     return
 }
 
