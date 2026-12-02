@@ -45,7 +45,7 @@ function Invoke-RebootCase {
   $state = [pscustomobject]@{
     BootReads = 0
     Shutdowns = 0
-    TaskLookups = 0
+    TaskCleanups = 0
     Messages = [System.Collections.Generic.List[string]]::new()
   }
 
@@ -54,12 +54,11 @@ function Invoke-RebootCase {
     param($Object, $ForegroundColor)
     $state.Messages.Add([string]$Object)
   }
-  function Get-ScheduledTask {
-    param($TaskName, $ErrorAction)
-    $state.TaskLookups++
-    return $null
+  function Remove-WuForcedRebootTask {
+    param($Context)
+    Assert-True ($Context -eq 'before reboot') 'Expected forced-reboot cleanup.'
+    $state.TaskCleanups++
   }
-  function Unregister-ScheduledTask { throw 'Unexpected task removal.' }
   function Get-CimInstance { throw 'The forced-reboot check must not query WMI.' }
   function Get-WuSystemBootTimeUtc {
     $state.BootReads++
@@ -96,14 +95,14 @@ $cases = @(
 )
 foreach ($case in $cases) {
   $result = Invoke-RebootCase -ArmedAt $case.ArmedAt -BootTimeUtc $case.BootTime
-  Assert-True ($result.BootReads -eq 1 -and $result.TaskLookups -eq 1) "Expected one boot check and one mocked task lookup: $($case.Name)"
+  Assert-True ($result.BootReads -eq 1 -and $result.TaskCleanups -eq 1) "Expected one boot check and one forced-task cleanup: $($case.Name)"
   Assert-True ($result.Shutdowns -eq $case.Shutdowns) "Wrong reboot decision: $($case.Name)"
   Write-Host "PASS    $($case.Name)"
 }
 
 foreach ($invalidText in @('', 'not-a-timestamp')) {
   $result = Invoke-RebootCase -ArmedAt $invalidText -BootTimeUtc $armedUtc
-  Assert-True ($result.BootReads -eq 0 -and $result.TaskLookups -eq 0 -and $result.Shutdowns -eq 0) 'Missing or invalid armed-at timestamps must refuse reboot before any external operation.'
+  Assert-True ($result.BootReads -eq 0 -and $result.TaskCleanups -eq 0 -and $result.Shutdowns -eq 0) 'Missing or invalid armed-at timestamps must refuse reboot before any external operation.'
 }
 Write-Host 'PASS    Missing and invalid armed-at timestamps refuse reboot.'
 

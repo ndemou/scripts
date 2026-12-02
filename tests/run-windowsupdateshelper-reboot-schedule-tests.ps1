@@ -211,11 +211,14 @@ $guardBlock = [scriptblock]::Create($expiredGuard[0].Extent.Text + "`n" + '$Stat
 Assert-True (-not $State.PendingWork) 'Expired continuation must return before installation.'
 
 Reset-State
-$cleanup = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Extent.Text -match 'during startup cleanup' })
-$State.ExistingTasks = @('WindowsUpdateHelper-ScheduledReboot')
-$taskName = 'WindowsUpdateHelper-ForcedReboot'
+$cleanup = @($ast.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^if \(-not \$XXX_RebootNow\)' })
+$cleanupContext = [System.Collections.Generic.List[string]]::new()
+function Remove-WuForcedRebootTask { param($Context) $cleanupContext.Add($Context) }
+$XXX_RebootNow = $false
 & ([scriptblock]::Create($cleanup[0].Extent.Text))
-Assert-True ($State.Removed.Count -eq 0) 'Another helper invocation must preserve the future scheduled reboot.'
+$XXX_RebootNow = $true
+& ([scriptblock]::Create($cleanup[0].Extent.Text))
+Assert-True (($cleanupContext -join ',') -eq 'during startup cleanup') 'Normal startup cleans up the forced task once, and forced mode handles its own cleanup.'
 
 $abort = @($ast.EndBlock.Statements | Where-Object { $_.Extent.Text.StartsWith('if($AbortReboot)') })
 Reset-State

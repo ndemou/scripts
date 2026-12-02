@@ -976,6 +976,34 @@ function Get-DescrFromHResult([int]$hr) {
 #       Generic Helper Functions
 # -------------------------------------------------------------------------------------------------
 
+function Remove-WuForcedRebootTask {
+  param([string]$Context)
+
+  $taskPath = '\WindowsUpdateHelper-ForcedReboot'
+  $process = $null
+  Write-Host ("{0} Cleaning up forced-reboot task '{1}' {2}." -f (Get-Date), $taskPath, $Context)
+  try {
+    # The ScheduledTasks CIM provider can stall even when Task Scheduler responds.
+    $scheduler = Join-Path $env:SystemRoot 'System32\schtasks.exe'
+    $process = Start-Process -FilePath $scheduler -ArgumentList @('/delete', '/tn', $taskPath, '/f', '/hresult') -WindowStyle Hidden -PassThru -ErrorAction Stop
+    if (-not $process.WaitForExit(10000)) {
+      if (-not $process.HasExited) { $process.Kill() }
+      throw 'Task Scheduler did not respond within 10 seconds.'
+    }
+
+    $result = $process.ExitCode
+    if ($result -eq 0) {
+      Write-Host ("{0} Removed forced-reboot task '{1}'." -f (Get-Date), $taskPath)
+    } elseif ($result -ne 0x80070002) { # ERROR_FILE_NOT_FOUND
+      throw ('schtasks.exe returned HRESULT 0x{0:X8}.' -f $result)
+    }
+  } catch {
+    Write-Warning ("Could not clean up forced-reboot task '{0}' {1}. {2}" -f $taskPath, $Context, $_.Exception.Message)
+  } finally {
+    if ($process) { $process.Dispose() }
+  }
+}
+
 <#
 .SYNOPSIS
 Registers a scheduled task that runs this script later to force a reboot.
@@ -2855,14 +2883,9 @@ if($XXX_ScheduledRebootAt -ne [datetimeoffset]::MinValue){
 }
 
 # Legacy cleanup only: never remove a future -RebootAt task on another run.
-$taskName='WindowsUpdateHelper-ForcedReboot'
-try{
-  Write-Host ("{0} Checking for forced-reboot task '{1}' during startup cleanup." -f (Get-Date), $taskName)
-  if(Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue){
-    Write-Host ("{0} Removing forced-reboot task '{1}' during startup cleanup." -f (Get-Date), $taskName)
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-  }
-} catch {}
+if (-not $XXX_RebootNow) {
+  Remove-WuForcedRebootTask -Context 'during startup cleanup'
+}
 
 #-------------------------------------------------------------------------------
 # Implement -XXX_RebootNow
@@ -2890,14 +2913,7 @@ if($XXX_RebootNow){
   }
   $armedUtc=$armed.ToUniversalTime()
 
-  $taskName='WindowsUpdateHelper-ForcedReboot'
-  try{
-    Write-Host ("{0} Checking for forced-reboot task '{1}' before reboot." -f (Get-Date), $taskName)
-    if(Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue){
-      Write-Host ("{0} Removing forced-reboot task '{1}' before reboot." -f (Get-Date), $taskName)
-      Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-    }
-  } catch {}
+  Remove-WuForcedRebootTask -Context 'before reboot'
 
   try{
     Write-Host ("{0} Estimating system boot time using GetTickCount64 before the forced-reboot check." -f (Get-Date))

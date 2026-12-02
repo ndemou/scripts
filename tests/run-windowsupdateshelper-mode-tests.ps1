@@ -35,16 +35,16 @@ function Start-WuTranscript {
     $modeTestState.Logging++
     [pscustomobject]@{ TranscriptEnabled = $false }
 }
-function Get-ScheduledTask { param($TaskName, $ErrorAction) $modeTestState.TaskReads++ }
+function Remove-WuForcedRebootTask { param($Context) $modeTestState.TaskCleanups++ }
 function Get-WuRebootTime { param($Schedule) [datetime]'2026-11-01T06:14:00' }
 
 foreach ($arguments in @(
     @{}, @{ Interactive = $true }, @{ Debug = $true }, @{ Install = $false },
     @{ Download = $false; Reboot = $false }
 )) {
-    $modeTestState = @{ Installs = 0; Logging = 0; TaskReads = 0; Messages = @() }
+    $modeTestState = @{ Installs = 0; Logging = 0; TaskCleanups = 0; Messages = @() }
     & $dispatch @arguments
-    Assert-True ($modeTestState.Installs -eq 0 -and $modeTestState.Logging -eq 0 -and $modeTestState.TaskReads -eq 0) 'No installation request must exit before logging, task cleanup, or installation.'
+    Assert-True ($modeTestState.Installs -eq 0 -and $modeTestState.Logging -eq 0 -and $modeTestState.TaskCleanups -eq 0) 'No installation request must exit before logging, task cleanup, or installation.'
     Assert-True (($modeTestState.Messages -join "`n") -match '-Status Offline[\s\S]*-Install[\s\S]*-ShowHistory') 'Usage must show how to select status, installation, and history.'
 }
 
@@ -56,7 +56,7 @@ foreach ($arguments in @(
     @{ Install = $true; Interactive = $true }, @{ XXX_ResumeAfterReboot = $true },
     @{ XXX_ResumeAfterReboot = $true; XXX_RebootAtUntil = [datetimeoffset]'2026-11-01T07:14:00Z' }
 )) {
-    $modeTestState = @{ Installs = 0; Logging = 0; TaskReads = 0; Messages = @() }
+    $modeTestState = @{ Installs = 0; Logging = 0; TaskCleanups = 0; Messages = @() }
     & $dispatch @arguments
     Assert-True ($modeTestState.Installs -eq 1 -and $modeTestState.Logging -eq 1) 'Explicit and compatible installation requests must reach the installation boundary.'
 }

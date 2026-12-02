@@ -202,21 +202,22 @@ $tests = @(
     Name = 'Startup diagnostic output is only shown with Debug'
     Body = {
       # Exercise the entry point without touching real tasks or transcript files.
-      $taskQueries = [System.Collections.Generic.List[string]]::new()
-      function Get-ScheduledTask {
-        [CmdletBinding()]
-        param([string]$TaskName)
-        $taskQueries.Add($TaskName)
-        return $null
+      $taskCleanup = [System.Collections.Generic.List[string]]::new()
+      function Start-Process {
+        param($FilePath, $ArgumentList, $WindowStyle, [switch]$PassThru, $ErrorAction)
+        $taskCleanup.Add($ArgumentList[2])
+        $process = [pscustomobject]@{ ExitCode = 0x80070002 }
+        $process | Add-Member ScriptMethod WaitForExit { $true }
+        $process | Add-Member ScriptMethod Dispose {}
+        $process
       }
-      function Unregister-ScheduledTask { throw 'Unexpected task removal during a logging test.' }
       function Start-Transcript { param($Path, [switch]$Force) }
       function Stop-Transcript {}
 
       $normalOutput = & $scriptPath -ListRecentLogs 6>&1 | Out-String
       $debugOutput = & $scriptPath -ListRecentLogs -Debug 6>&1 | Out-String
 
-      Assert-Equal $taskQueries.Count 2 'Expected both entry-point runs to use the task mock.'
+      Assert-Equal ($taskCleanup -join ',') '\WindowsUpdateHelper-ForcedReboot,\WindowsUpdateHelper-ForcedReboot' 'Expected both runs to clean up only the root forced-reboot task.'
 
       Assert-True (-not ($normalOutput -match 'Logging to file:')) 'Did not expect transcript path output without -Debug.'
       Assert-True (-not ($normalOutput -match 'Debug: Command:')) 'Did not expect command diagnostics without -Debug.'
