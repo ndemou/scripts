@@ -31,6 +31,7 @@ Show reboot, installation history, and pending update information.
 Status includes the active OS build, matching installed CBS cumulative package,
 and the last cumulative installation attempt tracked by this Helper.
 Status defaults to Online, which also checks Microsoft's monthly security baseline.
+Pending update scans time out after 120 seconds online or 30 seconds offline.
 Offline uses cached update information and lists
 only updates already downloaded. Online scans the configured Windows Update
 source (including WSUS when configured) and lists downloaded and undownloaded
@@ -271,6 +272,8 @@ param(
     [Parameter(ParameterSetName='Status', Mandatory=$true)][switch]$Status,
     [Parameter(ParameterSetName='Status', Position=0)][ValidateSet('Offline','Online')][string]$StatusMode = 'Online',
 
+    [Parameter(ParameterSetName='StatusScan', Mandatory=$true)][ValidateSet('Offline','Online')][string]$XXX_StatusScan,
+
     [Parameter(ParameterSetName='History', Mandatory=$true)][switch]$ShowHistory,
     [Parameter(ParameterSetName='History')][int]$MaxResults = 30,
     [Parameter(ParameterSetName='History')][int]$LastDays,
@@ -317,20 +320,20 @@ function Test-WuSecurityOrCriticalUpdate($Update) {
     return $false
 }
 
-function Write-WuHiddenSecurityUpdates($Searcher) {
+function Get-WuHiddenSecurityWarnings($Searcher) {
     try {
         $result = $Searcher.Search("IsInstalled=0 and IsHidden=1 and Type='Software'")
         if ([int]$result.ResultCode -ne 2) {
-            Write-Warning "Hidden security/critical update check incomplete ($(Get-DescrFromResultCode $result.ResultCode), ResultCode $($result.ResultCode))."
+            Write-Output "Hidden security/critical update check incomplete ($(Get-DescrFromResultCode $result.ResultCode), ResultCode $($result.ResultCode))."
             return
         }
         foreach ($update in $result.Updates) {
             if (Test-WuSecurityOrCriticalUpdate $update) {
-                Write-Warning "Hidden, uninstalled security or critical update: $($update.Title)"
+                Write-Output "Hidden, uninstalled security or critical update: $($update.Title)"
             }
         }
     } catch {
-        Write-Warning "Hidden security/critical update check failed: $($_.Exception.Message)"
+        Write-Output "Hidden security/critical update check failed: $($_.Exception.Message)"
     }
 }
 
@@ -717,27 +720,25 @@ function Show-WuStatusSummary {
     }
 }
 
-function Get-WuPendingUpdateStatus {
-    [CmdletBinding()]
-    param([Parameter(Mandatory=$true)][ValidateSet('Offline','Online')][string]$Mode)
-
+function New-WuStatusSearcher([string]$Mode) {
     $session = New-Object -ComObject 'Microsoft.Update.Session' -ErrorAction Stop
     $searcher = $session.CreateUpdateSearcher()
     $searcher.Online = ($Mode -eq 'Online')
     $searcher.CanAutomaticallyUpgradeService = $false
-    Show-WuStatusSummary -Mode $Mode -Searcher $searcher
+    $searcher
+}
 
+function Get-WuStatusScan([string]$Mode) {
+    $searcher = New-WuStatusSearcher $Mode
     $criteria = "(IsInstalled=0 and IsHidden=0 and DeploymentAction='Installation') or (IsInstalled=0 and IsHidden=0 and DeploymentAction='OptionalInstallation')"
     $result = $searcher.Search($criteria)
     if ([int]$result.ResultCode -ne 2) {
         throw "Visible Windows Update status scan incomplete ($(Get-DescrFromResultCode $result.ResultCode), ResultCode $($result.ResultCode))."
     }
-    $count = 0
     $security = 0
-    for ($i = 0; $i -lt $result.Updates.Count; $i++) {
+    $updates = @(for ($i = 0; $i -lt $result.Updates.Count; $i++) {
         $update = $result.Updates.Item($i)
         if ($Mode -eq 'Offline' -and -not $update.IsDownloaded) { continue }
-        $count++
         if (Test-WuSecurityOrCriticalUpdate $update) { $security++ }
         [pscustomobject]@{
             Downloaded = [bool]$update.IsDownloaded
@@ -745,10 +746,61 @@ function Get-WuPendingUpdateStatus {
             Title = [string]$update.Title
             UpdateID = [string]$update.Identity.UpdateID
         }
+    })
+
+    [pscustomobject]@{
+        Updates = $updates
+        SecurityCount = $security
+        Warnings = @(if ($result.Updates.Count -eq 0) { Get-WuHiddenSecurityWarnings $searcher })
     }
+}
+
+function Invoke-WuStatusScanProcess([string]$ScriptPath, [string]$Mode, [int]$TimeoutSeconds) {
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -XXX_StatusScan {1}' -f $ScriptPath, $Mode
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $startInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $process = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        # A short wait lets PowerShell process Ctrl+C between calls.
+        while (-not $process.WaitForExit(200)) {
+            if ($elapsed.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                throw "Windows Update Agent $Mode search did not respond within $TimeoutSeconds seconds."
+            }
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "Windows Update Agent $Mode search failed (exit $($process.ExitCode)): $($stderr.GetAwaiter().GetResult().Trim())"
+        }
+        [Management.Automation.PSSerializer]::Deserialize($stdout.GetAwaiter().GetResult())
+    } finally {
+        try {
+            if (-not $process.HasExited) {
+                try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
+            }
+        } finally { $process.Dispose() }
+    }
+}
+
+function Get-WuPendingUpdateStatus {
+    [CmdletBinding()]
+    param([Parameter(Mandatory=$true)][ValidateSet('Offline','Online')][string]$Mode)
+
+    Show-WuStatusSummary -Mode $Mode -Searcher (New-WuStatusSearcher $Mode)
+    $timeout = if ($Mode -eq 'Offline') { 30 } else { 120 }
+    Write-Host "  Searching for pending updates ($Mode, timeout ${timeout}s)..."
+    $scan = Invoke-WuStatusScanProcess -ScriptPath $PSCommandPath -Mode $Mode -TimeoutSeconds $timeout
+    $scan.Updates
     $scope = if ($Mode -eq 'Offline') { 'downloaded, cached' } else { 'online' }
-    Write-Host "  Visible pending updates     $count ($security security or critical; $scope)"
-    if ($result.Updates.Count -eq 0) { Write-WuHiddenSecurityUpdates $searcher }
+    Write-Host "  Visible pending updates     $($scan.Updates.Count) ($($scan.SecurityCount) security or critical; $scope)"
+    foreach ($warning in $scan.Warnings) { Write-Warning $warning }
 }
 
 function Test-RebootPending {
@@ -2858,6 +2910,20 @@ WindowsUpdatesHelper.ps1 - choose one mode:
 Status and history do not download update payloads, install updates, or reboot.
 For full help: Get-Help .\WindowsUpdatesHelper.ps1 -Full
 '@
+    return
+}
+
+# Internal child process for the read-only status scan.
+if ($PSCmdlet.ParameterSetName -eq 'StatusScan') {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    try {
+        [Console]::Write([Management.Automation.PSSerializer]::Serialize((Get-WuStatusScan $XXX_StatusScan), 4))
+    } catch {
+        [Console]::Error.WriteLine($_.Exception.Message)
+        exit 1
+    }
     return
 }
 
