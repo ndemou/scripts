@@ -13,11 +13,15 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw $parseErrors[0] }
 $scanProcess = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-WuStatusScanProcess' }, $true)
-# Execute the real entry point with the real WUA scan logic, in the mock's process.
+. ([scriptblock]::Create(($scanProcess.Extent.Text -replace '^function Invoke-WuStatusScanProcess', 'function Invoke-TestWuStatusScanProcess')))
+# Use fake WUA in-process for most tests and a short deadline for worker integration tests.
 $statusScript = [scriptblock]::Create($ast.Extent.Text.Replace($scanProcess.Extent.Text, @'
-function Invoke-WuStatusScanProcess($ScriptPath, $Mode, $TimeoutSeconds) {
+function Invoke-WuStatusScanProcess($ScriptPath, $Mode, $TimeoutSeconds, [switch]$TraceStages) {
     $statusTestState.Timeouts += $TimeoutSeconds
     if ($statusTestState.SearchTimedOut) { throw [TimeoutException]::new('Simulated timeout') }
+    if ($statusTestState.WorkerPath) {
+        return Invoke-TestWuStatusScanProcess $statusTestState.WorkerPath $Mode 5 -TraceStages:$TraceStages
+    }
     Get-WuStatusScan $Mode
 }
 '@))
@@ -123,6 +127,7 @@ $statusTestState.Messages = @()
 $statusTestState.Output = @()
 $statusTestState.RebootPending = $false
 $statusTestState.SearchTimedOut = $false
+$statusTestState.WorkerPath = $null
 $statusTestState.HiddenUpdates = @()
 $statusTestState.Searches = @()
 $statusTestState.Timeouts = @()
@@ -202,6 +207,12 @@ $statusTestState.SearchTimedOut = $true
 $failure = $null
 try { $null = & $statusScript -Status } catch { $failure = $_ }
 Assert-True ($failure -and $failure.ErrorDetails.Message -match 'did not respond within 120 seconds') 'A timeout should explain how long Windows Update was given.'
+$offlineTimeoutMessage = 'Offline update check timed out after 30 seconds while waiting for Windows Update Agent. Pending downloaded updates: unknown.'
+$statusTestState.Output = @()
+$failure = $null
+try { $null = & $statusScript -Status Offline } catch { $failure = $_ }
+Assert-True ($failure.Exception -is [TimeoutException] -and $failure.ErrorDetails.Message -ceq $offlineTimeoutMessage) 'The offline timeout must report an unknown count and terminate.'
+Assert-True (-not ($statusTestState.Output | Where-Object Text -Match 'Last completed stage|Scan start time|Worker PID|Downloaded updates waiting to install')) 'A regular timeout should omit debug fields and a pending-update count.'
 $statusTestState.SearchTimedOut = $false
 $null = & $statusScript -Status
 Assert-True $statusTestState.Searches[-1].Online 'Bare -Status defaults to the online status mode.'
@@ -247,7 +258,7 @@ Assert-True ($statusTestState.ReleaseRequests[-1] -like '*/release-information')
 
 $before = $statusTestState.ComCalls
 Assert-Throws { & $statusScript -Status invalid }
-foreach ($option in @('Install', 'Download', 'Reboot', 'RebootAnyway', 'Interactive', 'AbortReboot', 'ShowHistory', 'ListRecentLogs', 'XXX_RebootNow', 'XXX_ResumeAfterReboot', 'XXX_ContinueAfterReboot')) {
+foreach ($option in @('Install', 'Download', 'Reboot', 'RebootAnyway', 'Interactive', 'AbortReboot', 'ShowHistory', 'ListRecentLogs', 'XXX_RebootNow', 'XXX_ResumeAfterReboot', 'XXX_ContinueAfterReboot', 'XXX_StatusTrace')) {
     $arguments = @{ Status = $true; StatusMode = 'Online' }
     $arguments[$option] = $true
     Assert-Throws { & $statusScript @arguments }
@@ -259,21 +270,74 @@ foreach ($option in @('RebootAt', 'InstallOptional', 'XXX_RebootArmedAt', 'XXX_S
 }
 Assert-True ($statusTestState.ComCalls -eq $before) 'Invalid/mixed modes must fail during binding, before any search.'
 Assert-True ($statusTestState.SideEffects -eq 0) 'Status must not touch logging, task cleanup, installation setup, or shutdown, even on failure.'
-. ([scriptblock]::Create($scanProcess.Extent.Text))
+$searcherDefinition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'New-WuStatusSearcher' }, $true)
+$fakeSearcher = @'
+function New-WuStatusSearcher([string]$Mode) {
+    [IO.File]::WriteAllText("$PSCommandPath.pid", [string]$PID)
+    $script:stall = 'TEST_STALL'
+    if ($script:stall -eq 'Startup') { [Threading.Thread]::Sleep(45000) }
+    $searcher = [pscustomobject]@{}
+    $searcher | Add-Member ScriptMethod Search {
+        param($Criteria)
+        if ($Criteria -match 'IsHidden=1') {
+            if ($script:stall -eq 'Hidden') { [Threading.Thread]::Sleep(45000) }
+            return [pscustomobject]@{ ResultCode = 2; Updates = @() }
+        }
+        if ($script:stall -eq 'Visible') { [Threading.Thread]::Sleep(45000) }
+        $collection = [pscustomobject]@{ Count = [int]($script:stall -ne 'Hidden') }
+        $collection | Add-Member ScriptMethod Item {
+            param($Index)
+            if ($script:stall -eq 'Results') { [Threading.Thread]::Sleep(45000) }
+            [pscustomobject]@{ IsDownloaded = $true; KBArticleIDs = @('123'); Title = 'Downloaded update'; Categories = @(); Identity = [pscustomobject]@{ UpdateID = 'downloaded' } }
+        }
+        [pscustomobject]@{ ResultCode = 2; Updates = $collection }
+    }
+    $searcher
+}
+'@
+
 $workerFile = Join-Path ([IO.Path]::GetTempPath()) ('WuStatus worker ' + [guid]::NewGuid().ToString('N') + '.ps1')
 $workerIdFile = "$workerFile.pid"
+$statusTestState.WorkerPath = $workerFile
+$expectedStages = [ordered]@{
+    Startup = 'none yet'
+    Visible = 'Windows Update Agent initialization'
+    Results = 'Visible-update search'
+    Hidden = 'Visible-update result processing'
+}
 try {
-    [IO.File]::WriteAllText($workerFile, @'
-param([string]$XXX_StatusScan)
-[IO.File]::WriteAllText("$PSCommandPath.pid", [string]$PID)
-[Threading.Thread]::Sleep(45000)
-'@)
-    $failure = $null
-    try { Invoke-WuStatusScanProcess $workerFile Offline 5 } catch { $failure = $_ }
-    Assert-True ($failure -and $failure.Exception.Message -match 'did not respond within 5 seconds') 'A stuck search worker must report a timeout.'
-    $workerId = [int][IO.File]::ReadAllText($workerIdFile)
-    $worker = Get-Process -Id $workerId -ErrorAction Ignore
-    Assert-True (-not $worker -or $worker.WaitForExit(3000)) 'A timed-out scan must terminate its child process.'
+    foreach ($stall in $expectedStages.Keys) {
+        [IO.File]::Delete($workerIdFile)
+        [IO.File]::WriteAllText($workerFile, $ast.Extent.Text.Replace($searcherDefinition.Extent.Text, $fakeSearcher.Replace('TEST_STALL', $stall)), [Text.UTF8Encoding]::new($true))
+        $statusTestState.Output = @()
+        $returnedUpdates = [Collections.Generic.List[object]]::new()
+        $testStarted = [DateTimeOffset]::Now
+        $failure = $null
+        try { & $statusScript -Status Offline -Debug | ForEach-Object { $returnedUpdates.Add($_) } } catch { $failure = $_ }
+        Assert-True ($failure.Exception -is [TimeoutException] -and $failure.ErrorDetails.Message -ceq $offlineTimeoutMessage) "$stall must return the terminating offline timeout."
+        Assert-True ($returnedUpdates.Count -eq 0 -and -not ($statusTestState.Output | Where-Object Text -Match 'Downloaded updates waiting to install')) "$stall must not emit a count or update objects."
+        Assert-Line 'Restart: No update restart is pending' Green
+        Assert-Line 'Last installed Windows OS update: 2024-02-13' White
+        Assert-Line ('Last completed stage: ' + $expectedStages[$stall] + '$') Gray
+        if ($stall -eq 'Startup') {
+            Assert-Line 'Scan start time: not yet started$' Gray
+        } else {
+            $start = ($statusTestState.Output | Where-Object Text -Match 'Scan start time: ').Text -replace '^\s*Scan start time: '
+            $scanStarted = [DateTimeOffset]::ParseExact($start, 'o', [Globalization.CultureInfo]::InvariantCulture)
+            Assert-True ($scanStarted -ge $testStarted -and $scanStarted -le [DateTimeOffset]::Now) "$stall should report when the visible search started."
+        }
+        $workerId = [int][IO.File]::ReadAllText($workerIdFile)
+        Assert-Line "Worker PID: $workerId$" Gray
+        $worker = Get-Process -Id $workerId -ErrorAction Ignore
+        Assert-True (-not $worker -or $worker.WaitForExit(3000)) "$stall timeout must terminate its child process."
+    }
+
+    [IO.File]::WriteAllText($workerFile, $ast.Extent.Text.Replace($searcherDefinition.Extent.Text, $fakeSearcher.Replace('TEST_STALL', 'None')), [Text.UTF8Encoding]::new($true))
+    $statusTestState.Output = @()
+    $successful = @(& $statusScript -Status Offline -Debug)
+    Assert-True ($successful.Count -eq 1 -and $successful[0].UpdateID -eq 'downloaded') 'A successful worker must still return its normal output object.'
+    Assert-Line 'Downloaded updates waiting to install: 1' Yellow
+    Assert-True (-not ($statusTestState.Output | Where-Object Text -Match 'Last completed stage|Scan start time|Worker PID')) 'A successful worker should not print timeout diagnostics.'
 } finally {
     [IO.File]::Delete($workerFile)
     [IO.File]::Delete($workerIdFile)

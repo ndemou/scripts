@@ -272,6 +272,7 @@ param(
     [Parameter(ParameterSetName='Status', Position=0)][ValidateSet('Offline','Online')][string]$StatusMode = 'Online',
 
     [Parameter(ParameterSetName='StatusScan', Mandatory=$true)][ValidateSet('Offline','Online')][string]$XXX_StatusScan,
+    [Parameter(ParameterSetName='StatusScan')][switch]$XXX_StatusTrace,
 
     [Parameter(ParameterSetName='History', Mandatory=$true)][switch]$ShowHistory,
     [Parameter(ParameterSetName='History')][int]$MaxResults = 30,
@@ -322,6 +323,7 @@ function Test-WuSecurityOrCriticalUpdate($Update) {
 function Get-WuHiddenSecurityWarnings($Searcher) {
     try {
         $result = $Searcher.Search("IsInstalled=0 and IsHidden=1 and Type='Software'")
+        Write-WuStatusCheckpoint 'Last completed stage' 'Hidden-update search'
         if ([int]$result.ResultCode -ne 2) {
             throw "Hidden update search returned $($result.ResultCode): $(Get-DescrFromResultCode $result.ResultCode)."
         }
@@ -722,10 +724,18 @@ function New-WuStatusSearcher([string]$Mode) {
     $searcher
 }
 
+# Keep checkpoints on stderr so stdout contains only the serialized result.
+function Write-WuStatusCheckpoint([string]$Field, [string]$Value) {
+    if ($XXX_StatusTrace) { [Console]::Error.WriteLine("WU status checkpoint: ${Field}: $Value") }
+}
+
 function Get-WuStatusScan([string]$Mode) {
     $searcher = New-WuStatusSearcher $Mode
     $criteria = "(IsInstalled=0 and IsHidden=0 and DeploymentAction='Installation') or (IsInstalled=0 and IsHidden=0 and DeploymentAction='OptionalInstallation')"
+    Write-WuStatusCheckpoint 'Last completed stage' 'Windows Update Agent initialization'
+    Write-WuStatusCheckpoint 'Scan start time' ([DateTimeOffset]::Now.ToString('o'))
     $result = $searcher.Search($criteria)
+    Write-WuStatusCheckpoint 'Last completed stage' 'Visible-update search'
     if ([int]$result.ResultCode -ne 2) {
         throw "Visible Windows Update status scan incomplete ($(Get-DescrFromResultCode $result.ResultCode), ResultCode $($result.ResultCode))."
     }
@@ -742,23 +752,27 @@ function Get-WuStatusScan([string]$Mode) {
         }
     })
 
+    $hasVisibleUpdates = $result.Updates.Count -gt 0
+    Write-WuStatusCheckpoint 'Last completed stage' 'Visible-update result processing'
     [pscustomobject]@{
         Updates = $updates
         SecurityCount = $security
-        Warnings = @(if ($result.Updates.Count -eq 0) { Get-WuHiddenSecurityWarnings $searcher })
+        Warnings = @(if (-not $hasVisibleUpdates) { Get-WuHiddenSecurityWarnings $searcher })
     }
 }
 
-function Invoke-WuStatusScanProcess([string]$ScriptPath, [string]$Mode, [int]$TimeoutSeconds) {
+function Invoke-WuStatusScanProcess([string]$ScriptPath, [string]$Mode, [int]$TimeoutSeconds, [switch]$TraceStages) {
     $startInfo = [Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -XXX_StatusScan {1}' -f $ScriptPath, $Mode
+    if ($TraceStages) { $startInfo.Arguments += ' -XXX_StatusTrace' }
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     $startInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
     $startInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $timeoutError = $null
     $process = [Diagnostics.Process]::Start($startInfo)
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -767,17 +781,27 @@ function Invoke-WuStatusScanProcess([string]$ScriptPath, [string]$Mode, [int]$Ti
         # A short wait lets PowerShell process Ctrl+C between calls.
         while (-not $process.WaitForExit(200)) {
             if ($elapsed.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-                throw [TimeoutException]::new("Windows Update Agent $Mode search did not respond within $TimeoutSeconds seconds.")
+                $timeoutError = [TimeoutException]::new("Windows Update Agent $Mode search did not respond within $TimeoutSeconds seconds.")
+                throw $timeoutError
             }
         }
         if ($process.ExitCode -ne 0) {
-            throw "Windows Update Agent $Mode search failed (exit $($process.ExitCode)): $($stderr.GetAwaiter().GetResult().Trim())"
+            $workerError = $stderr.GetAwaiter().GetResult() -replace '(?m)^WU status checkpoint: [^\r\n]*\r?\n'
+            throw "Windows Update Agent $Mode search failed (exit $($process.ExitCode)): $($workerError.Trim())"
         }
         [Management.Automation.PSSerializer]::Deserialize($stdout.GetAwaiter().GetResult())
     } finally {
         try {
             if (-not $process.HasExited) {
                 try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
+            }
+            if ($timeoutError -and $TraceStages) {
+                $timeoutError.Data['WorkerPid'] = $process.Id
+                # Allow the redirected stderr reader to drain after killing the worker.
+                $null = [Threading.Tasks.Task]::WaitAny(@($stderr), 1000)
+                if ($stderr.Status -eq 'RanToCompletion') {
+                    $timeoutError.Data['StatusCheckpoints'] = $stderr.GetAwaiter().GetResult()
+                }
             }
         } finally { $process.Dispose() }
     }
@@ -802,13 +826,34 @@ function Get-WuPendingUpdateStatus {
 
     $timeout = if ($Mode -eq 'Offline') { 30 } else { 120 }
     Write-Host "  Checking for pending updates (up to $timeout seconds). Press Ctrl+C to cancel." -ForegroundColor White
-    try { $scan = Invoke-WuStatusScanProcess -ScriptPath $PSCommandPath -Mode $Mode -TimeoutSeconds $timeout }
+    try { $scan = Invoke-WuStatusScanProcess -ScriptPath $PSCommandPath -Mode $Mode -TimeoutSeconds $timeout -TraceStages:($ShowDetails -and $Mode -eq 'Offline') }
     catch {
-        if ($ShowDetails) { Write-Host "    Windows Update Agent: $($_.Exception.Message)" -ForegroundColor Gray }
-        $reason = if ($_.Exception -is [TimeoutException]) { "Windows Update did not respond within $timeout seconds." }
-        else { 'Windows Update could not complete the check for pending updates.' }
-        $message = "$reason Open Windows Update on this computer and check again."
-        if ($rebootPending) { $message += ' Restart the computer first to finish installing updates.' }
+        if ($Mode -eq 'Offline' -and $_.Exception -is [TimeoutException]) {
+            $message = "Offline update check timed out after $timeout seconds while waiting for Windows Update Agent. Pending downloaded updates: unknown."
+            if ($ShowDetails) {
+                $checkpoints = $_.Exception.Data['StatusCheckpoints']
+                $workerPid = $_.Exception.Data['WorkerPid']
+                $diagnostics = [ordered]@{
+                    'Last completed stage' = if ($null -eq $checkpoints) { 'unavailable' } else { 'none yet' }
+                    'Scan start time' = if ($null -eq $checkpoints) { 'unavailable' } else { 'not yet started' }
+                    'Worker PID' = if ($workerPid) { $workerPid } else { 'unavailable' }
+                }
+                foreach ($line in ($checkpoints -split '\r?\n')) {
+                    if ($line -match '^WU status checkpoint: (Last completed stage|Scan start time): (.+)$') {
+                        $diagnostics[$Matches[1]] = $Matches[2]
+                    }
+                }
+                foreach ($field in $diagnostics.Keys) {
+                    Write-Host ('    {0}: {1}' -f $field, $diagnostics[$field]) -ForegroundColor Gray
+                }
+            }
+        } else {
+            if ($ShowDetails) { Write-Host "    Windows Update Agent: $($_.Exception.Message)" -ForegroundColor Gray }
+            $reason = if ($_.Exception -is [TimeoutException]) { "Windows Update did not respond within $timeout seconds." }
+            else { 'Windows Update could not complete the check for pending updates.' }
+            $message = "$reason Open Windows Update on this computer and check again."
+            if ($rebootPending) { $message += ' Restart the computer first to finish installing updates.' }
+        }
         $_.ErrorDetails = [Management.Automation.ErrorDetails]::new($message)
         $PSCmdlet.ThrowTerminatingError($_)
     }
