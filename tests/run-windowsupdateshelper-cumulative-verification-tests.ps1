@@ -11,7 +11,7 @@ if ($errors.Count -gt 0) { throw ($errors | Out-String) }
 function Assert-Equal($Actual, $Expected, [string]$Context) {
     if ($Actual -cne $Expected) { throw "$Context Expected '$Expected', observed '$Actual'." }
 }
-foreach ($name in @('Get-WuServer2022CumulativeReleases', 'Set-WuCumulativeEvidence', 'Invoke-WuCumulativeVerification', 'Write-WuCumulativeAttemptStatus', 'Complete-WuCumulativeAttempts')) {
+foreach ($name in @('Get-WuReleaseHistory', 'Get-WuCumulativeAttempts', 'Set-WuCumulativeEvidence', 'Invoke-WuCumulativeVerification', 'Write-WuCumulativeAttemptStatus', 'Complete-WuCumulativeAttempts')) {
     $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if (-not $definition) { throw "Missing function $name." }
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -19,16 +19,13 @@ foreach ($name in @('Get-WuServer2022CumulativeReleases', 'Set-WuCumulativeEvide
 
 $html = @'
 <table>
+<tr><th>Servicing option</th><th>Update type</th><th>Availability date</th><th>Build</th><th>KB article</th></tr>
 <tr><td>LTSC</td><td>2026-11 B</td><td>2026-11-10</td><td>20348.5870</td><td><a href="kb">KB5131090</a></td></tr>
 <tr><td>LTSC</td><td>2026-11 OOB</td><td>2026-11-13</td><td>20348.5873</td><td>KB5136487</td></tr>
 <tr><td>LTSC</td><td>2026-11 B</td><td>2026-11-10</td><td>26100.33822</td><td>KB5131080</td></tr>
 <tr><td>2026.11 B</td><td>Baseline (Restart)</td><td>2026-11-10</td><td>20348.5870</td><td>KB5131090</td></tr>
 </table>
 '@
-$releases = @(Get-WuServer2022CumulativeReleases $html)
-Assert-Equal $releases.Count 2 'The release map must select the Server 2022 LTSC rows.'
-Assert-Equal $releases[0].Build '20348.5870' 'The monthly release maps to its actual build.'
-Assert-Equal $releases[1].KB 'KB5136487' 'The OOB cumulative release remains mappable.'
 
 $script:attempts = @()
 $script:packages = @()
@@ -37,6 +34,21 @@ $script:armCount = 0
 $script:rebootPending = $true
 $script:system = [pscustomobject]@{ Supported = $true; Build = '20348.5761'; BootUtc = '2026-11-16T09:31:40Z' }
 function Get-WuCumulativeSystem { $script:system }
+function Invoke-WebRequest {
+    [CmdletBinding()] param($Uri, [switch]$UseBasicParsing, $TimeoutSec)
+    [pscustomobject]@{ Content = $html }
+}
+$updates = foreach ($kb in '5131090', '5136487', '5131080') {
+    [pscustomobject]@{
+        Title = 'Cumulative Update for Windows Server 2022'
+        KBArticleIDs = @($kb)
+        Identity = [pscustomobject]@{ UpdateID = $kb; RevisionNumber = 1 }
+    }
+}
+$mapped = @(Get-WuCumulativeAttempts $updates)
+Assert-Equal $mapped[0].ExpectedBuild '20348.5870' 'The monthly release maps to its actual build.'
+Assert-Equal $mapped[1].ExpectedBuild '20348.5873' 'The OOB cumulative release remains mappable.'
+Assert-Equal $mapped[2].ExpectedBuild $null 'A different Windows build family must not be mapped.'
 function Get-WuCbsCumulativePackages { $script:packages }
 function Read-WuCumulativeAttempts { $script:attempts }
 function Save-WuCumulativeAttempt($Attempt) { $script:written += $Attempt.State }

@@ -348,14 +348,26 @@ function Get-WuCumulativeSystem {
     }
 }
 
-function Get-WuServer2022CumulativeReleases([string]$Html) {
-    foreach ($row in [regex]::Matches($Html, '(?is)<tr\b[^>]*>(.*?)</tr>')) {
-        $cells = @([regex]::Matches($row.Groups[1].Value, '(?is)<td\b[^>]*>(.*?)</td>') | ForEach-Object {
+function Get-WuReleaseHistory([string]$Html, [int]$BuildNumber) {
+    foreach ($table in [regex]::Matches($Html, '(?is)<table\b[^>]*>.*?</table>')) {
+        $headers = @([regex]::Matches($table.Value, '(?is)<th\b[^>]*>(.*?)</th>') | ForEach-Object {
             [Net.WebUtility]::HtmlDecode(($_.Groups[1].Value -replace '<[^>]+>', '')).Trim()
         })
-        if ($cells.Count -ne 5 -or $cells[0] -ne 'LTSC' -or $cells[1] -notmatch '^\d{4}-\d{2}\s+(?:[A-Z]|OOB)$' -or
-            $cells[3] -notmatch '^20348\.\d+$' -or $cells[4] -notmatch '^KB\d+$') { continue }
-        [pscustomobject]@{ KB = $cells[4]; Build = $cells[3] }
+        # Summary and Hotpatch tables use different columns.
+        if (($headers -join '|') -ne 'Servicing option|Update type|Availability date|Build|KB article') { continue }
+        foreach ($row in [regex]::Matches($table.Value, '(?is)<tr\b[^>]*>(.*?)</tr>')) {
+            $cells = @([regex]::Matches($row.Value, '(?is)<td\b[^>]*>(.*?)</td>') | ForEach-Object {
+                [Net.WebUtility]::HtmlDecode(($_.Groups[1].Value -replace '<[^>]+>', '')).Trim()
+            })
+            if ($cells.Count -ne 5 -or $cells[3] -notmatch "^$BuildNumber\.\d+$") { continue }
+            [pscustomobject]@{
+                ServicingOption = $cells[0]
+                UpdateType = $cells[1]
+                PublishedDate = $cells[2]
+                Build = [version]$cells[3]
+                KB = $cells[4]
+            }
+        }
     }
 }
 
@@ -376,7 +388,9 @@ function Get-WuCumulativeAttempts($Updates) {
     try {
         $uri = 'https://learn.microsoft.com/en-us/windows/release-health/windows-server-release-info'
         $response = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop
-        $releases = @(Get-WuServer2022CumulativeReleases -Html $response.Content)
+        $releases = @(Get-WuReleaseHistory -Html $response.Content -BuildNumber 20348 | Where-Object {
+            $_.ServicingOption -eq 'LTSC' -and $_.UpdateType -match '^\d{4}-\d{2}\s+(?:[A-Z]|OOB)$' -and $_.KB -match '^KB\d+$'
+        })
         if ($releases.Count -eq 0) { throw 'No Server 2022 LTSC cumulative builds were found in Microsoft release history.' }
     } catch {
         Write-Warning "Cumulative verification cannot resolve the expected build from Microsoft release history. $($_.Exception.Message)"
@@ -385,7 +399,7 @@ function Get-WuCumulativeAttempts($Updates) {
     foreach ($update in $candidates) {
         $kbs = @($update.KBArticleIDs | ForEach-Object { "KB$_" })
         $identified = @($releases | Where-Object { $_.KB -in $kbs } | Sort-Object KB, Build -Unique)
-        $expected = if ($identified.Count -eq 1) { $identified[0].Build } else { $null }
+        $expected = if ($identified.Count -eq 1) { $identified[0].Build.ToString() } else { $null }
         [pscustomobject]@{
             RecordId = 'Attempt_' + [guid]::NewGuid().ToString('N')
             StartedUtc = [datetime]::UtcNow.ToString('o')
@@ -599,6 +613,61 @@ function Show-WuCumulativeVerificationStatus {
     } catch { Write-Warning "Cumulative verification history unavailable. $($_.Exception.Message)" }
 }
 
+# Status checks adapted from GetComputerHealth's HealthTest-WindowsUpdates.ps1.
+function Write-WuInstalledUpdateAge([datetime]$Now) {
+    try {
+        $lastInstalled = $null
+        foreach ($hotfix in Get-HotFix -ErrorAction Stop) {
+            if (-not $hotfix.InstalledOn) { continue }
+            $date = [datetime]$hotfix.InstalledOn
+            if ($date -gt $Now) { throw 'An installed update has a future installation date.' }
+            if ($null -eq $lastInstalled -or $date -gt $lastInstalled) { $lastInstalled = $date }
+        }
+        if ($null -eq $lastInstalled) { throw 'No installed CBS update has a usable installation date.' }
+        $age = [math]::Floor(($Now - $lastInstalled).TotalDays)
+        Write-Host ('  Latest installed CBS update {0:yyyy-MM-dd} ({1} days ago)' -f $lastInstalled, $age)
+    } catch {
+        Write-Host "  Latest installed CBS update Unavailable ($($_.Exception.Message))"
+    }
+}
+
+function Write-WuMonthlySecurityBaseline([datetime]$Now) {
+    try {
+        $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        if (-not $os.CurrentBuildNumber -or $null -eq $os.UBR -or -not $os.InstallationType) {
+            throw 'Cannot identify the installed Windows build, revision, and installation type.'
+        }
+        $buildNumber = [int]$os.CurrentBuildNumber
+        $installed = [version]"$buildNumber.$($os.UBR)"
+        if ($os.InstallationType -like 'Server*') { $page = 'windows-server-release-info' }
+        elseif ($os.InstallationType -ne 'Client') { throw "Unsupported Windows installation type '$($os.InstallationType)'." }
+        elseif ($buildNumber -ge 22000) { $page = 'windows11-release-information' }
+        else { $page = 'release-information' }
+
+        $uri = "https://learn.microsoft.com/en-us/windows/release-health/$page"
+        $response = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+        $releases = @(Get-WuReleaseHistory -Html $response.Content -BuildNumber $buildNumber | Where-Object UpdateType -match '^\d{4}-\d{2}\s+B$' | Sort-Object Build -Descending)
+        if ($releases.Count -eq 0) { throw "No monthly security baseline found for build $buildNumber." }
+
+        foreach ($release in $releases) {
+            $release.KB = [regex]::Match($release.KB, '\bKB\d+\b').Value
+            if (-not $release.KB) { throw 'A matching Microsoft security release has no KB identifier.' }
+            $date = [datetime]::ParseExact($release.PublishedDate, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+            $release.PublishedDate = [datetime]::SpecifyKind($date, [DateTimeKind]::Utc)
+        }
+        $latest = $releases[0]
+        if ($latest.PublishedDate -gt $Now.ToUniversalTime()) { throw 'The Microsoft baseline has a future publication date.' }
+        if ($installed -lt $latest.Build) {
+            $firstMissing = $releases | Where-Object Build -gt $installed | Sort-Object PublishedDate | Select-Object -First 1
+            Write-Host ('  Monthly security baseline   Behind: installed {0}, latest {1} ({2}), gap since {3:yyyy-MM-dd}' -f $installed, $latest.Build, $latest.KB, $firstMissing.PublishedDate)
+        } else {
+            Write-Host ('  Monthly security baseline   Met: installed {0}, published baseline {1} ({2:yyyy-MM-dd})' -f $installed, $latest.Build, $latest.PublishedDate)
+        }
+    } catch {
+        Write-Host "  Monthly security baseline   Unavailable ($($_.Exception.Message))"
+    }
+}
+
 function Show-WuStatusSummary {
     param([string]$Mode, $Searcher)
 
@@ -640,33 +709,11 @@ function Show-WuStatusSummary {
         Write-Host "  Last WUA-reported install success Unavailable ($($_.Exception.Message))"
     }
 
-    $healthTest = 'C:\it\Get-ComputerHealth\bin\health-tests\HealthTest-WindowsUpdates.ps1'
-    try {
-        . $healthTest
-    } catch {
-        Write-Warning "Installed update age and monthly security baseline unavailable: $($_.Exception.Message)"
-        return
-    }
-
-    $age = Check-UpdateAge -Now $now
-    if ($age.Succeeded) {
-        Write-Host ('  Latest installed CBS update {0:yyyy-MM-dd} ({1} days ago)' -f $age.LastInstallDate, $age.AgeDays)
-    } else {
-        Write-Host "  Latest installed CBS update Unavailable ($($age.Error))"
-    }
+    Write-WuInstalledUpdateAge -Now $now
     if ($Mode -eq 'Offline') {
         Write-Host '  Monthly security baseline   Available with -Status Online'
-        return
-    }
-
-    $baseline = Get-OnlineWindowsSecurityBaseline -Now $now
-    if (-not $baseline.Succeeded) {
-        Write-Host "  Monthly security baseline   Unavailable ($($baseline.Error))"
-    } elseif ($baseline.Updates.Count -gt 0) {
-        $gap = $baseline.Updates[0]
-        Write-Host ('  Monthly security baseline   Behind: installed {0}, latest {1} ({2}), gap since {3:yyyy-MM-dd}' -f $baseline.InstalledBuild, $baseline.LatestBuild, $gap.KB, $gap.PublishedDate)
     } else {
-        Write-Host ('  Monthly security baseline   Met: installed {0}, published baseline {1} ({2:yyyy-MM-dd})' -f $baseline.InstalledBuild, $baseline.LatestBuild, $baseline.LatestPublishedDate)
+        Write-WuMonthlySecurityBaseline -Now $now
     }
 }
 

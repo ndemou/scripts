@@ -43,11 +43,24 @@ function Get-CimInstance {
 }
 function Get-ItemProperty {
     [CmdletBinding()] param([string]$LiteralPath)
-    [pscustomobject]@{ CurrentBuildNumber = '20348'; UBR = 5873; InstallationType = 'Server'; EditionID = 'ServerStandard' }
+    [pscustomobject]@{ CurrentBuildNumber = $statusTestState.Build; UBR = $statusTestState.Revision; InstallationType = $statusTestState.InstallationType; EditionID = 'ServerStandard' }
 }
 function Get-WindowsPackage {
     [CmdletBinding()] param([switch]$Online)
     [pscustomobject]@{ PackageName = 'Package_for_RollupFix~31bf3856ad364e35~amd64~~20348.5873.1.0'; PackageState = 'Installed' }
+}
+function Get-HotFix {
+    [CmdletBinding()] param()
+    if ($statusTestState.HotFixFailure) { throw 'Simulated CBS inventory failure' }
+    foreach ($date in @('2024-02-13', '2024-01-09', $null)) {
+        [pscustomobject]@{ InstalledOn = $date }
+    }
+}
+function Invoke-WebRequest {
+    [CmdletBinding()] param([string]$Uri, [switch]$UseBasicParsing, [int]$TimeoutSec)
+    $statusTestState.ReleaseRequests += $Uri
+    if ($statusTestState.ReleaseFailure) { throw 'Simulated release history failure' }
+    [pscustomobject]@{ Content = $statusTestState.ReleaseHtml.Replace('BUILD', $statusTestState.Build) }
 }
 function Get-ScheduledTask { Fail-SideEffect }
 function Unregister-ScheduledTask { Fail-SideEffect }
@@ -60,6 +73,24 @@ function Add-Type { Fail-SideEffect }
 function shutdown.exe { Fail-SideEffect }
 function Write-Host { param($Object, $ForegroundColor) $statusTestState.Messages += [string]$Object }
 
+$statusTestState.Build = '20348'
+$statusTestState.Revision = 9400
+$statusTestState.InstallationType = 'Server'
+$statusTestState.HotFixFailure = $false
+$statusTestState.ReleaseFailure = $false
+$statusTestState.ReleaseRequests = @()
+$statusTestState.ReleaseHtml = @'
+<table>
+<tr><th>Servicing option</th><th>Update type</th><th>Availability date</th><th>Build</th><th>KB article</th></tr>
+<tr><td>GA</td><td>2024-02 D</td><td>2024-02-27</td><td>BUILD.11000</td><td>KB1234569</td></tr>
+<tr><td>GA</td><td>2024-02 B</td><td>2024-02-13</td><td>BUILD.10000</td><td><a href="kb">KB1234568</a></td></tr>
+<tr><td>GA</td><td>2024-01 B</td><td>2024-01-09</td><td>BUILD.9500</td><td>KB1234567</td></tr>
+</table>
+<table>
+<tr><th>Update type</th><th>Type</th><th>Availability date</th><th>Build</th><th>KB article</th></tr>
+<tr><td>2024-02 B</td><td>Hotpatch</td><td>2024-02-13</td><td>BUILD.12000</td><td>KB1234570</td></tr>
+</table>
+'@
 $statusTestState.ComCalls = 0
 $statusTestState.SideEffects = 0
 $statusTestState.Messages = @()
@@ -91,7 +122,14 @@ $offline = @(& $scriptPath -Status offline)
 Assert-True ($offline.Count -eq 2 -and ($offline.UpdateID -join ',') -eq 'downloaded,optional') 'Offline must return only downloaded updates, including optional/interactive updates.'
 Assert-True (-not $statusTestState.Searches[0].Online) 'Offline must not scan online.'
 Assert-True ($offline[0].Downloaded -is [bool] -and $offline[0].KB -eq '123, 456' -and $offline[1].KB -eq '') 'Return usable objects, including multiple or absent KB IDs.'
+Assert-True ($statusTestState.ReleaseRequests.Count -eq 0) 'Offline must not request release history.'
+$summary = $statusTestState.Messages -join "`n"
+Assert-True ($summary -match 'Latest installed CBS update\s+2024-02-13' -and $summary -match 'Available with -Status Online') 'Offline reports the latest CBS update date and how to get the baseline.'
+$statusTestState.Messages = @()
 $online = @(& $scriptPath -Status ONLINE)
+$summary = $statusTestState.Messages -join "`n"
+Assert-True ($summary -match 'Behind: installed 20348\.9400, latest 20348\.10000 \(KB1234568\), gap since 2024-01-09') 'Use the latest B build and the first missing release, excluding previews and Hotpatch.'
+Assert-True ($statusTestState.ReleaseRequests[0] -like '*/windows-server-release-info') 'Server status must use the Microsoft Server release history.'
 Assert-True ($online.Count -eq 3 -and -not $online[1].Downloaded) 'Online must return downloaded and undownloaded updates.'
 Assert-True $statusTestState.Searches[1].Online 'Online must scan online.'
 Assert-True (-not $statusTestState.Searcher.CanAutomaticallyUpgradeService -and $statusTestState.Searcher.ServerSelection -eq 0) 'Disable agent self-upgrades and preserve the configured source.'
@@ -118,6 +156,25 @@ Assert-Throws { & $scriptPath -Status Offline }
 $statusTestState.SearchFailure = $false
 $null = & $scriptPath -Status
 Assert-True $statusTestState.Searches[-1].Online 'Bare -Status defaults to the online status mode.'
+
+$statusTestState.InstallationType = 'Client'
+$statusTestState.Build = '26200'
+$statusTestState.Revision = 10000
+$statusTestState.HotFixFailure = $true
+$statusTestState.Messages = @()
+$null = & $scriptPath -Status Online
+$summary = $statusTestState.Messages -join "`n"
+Assert-True ($summary -match 'Latest installed CBS update Unavailable \(Simulated CBS inventory failure\)' -and $summary -match 'Met: installed 26200\.10000') 'A CBS read failure must not block the online baseline.'
+Assert-True ($statusTestState.ReleaseRequests[-1] -like '*/windows11-release-information') 'Windows 11 status must use the Microsoft Windows 11 release history.'
+
+$statusTestState.Build = '19045'
+$statusTestState.HotFixFailure = $false
+$statusTestState.ReleaseFailure = $true
+$statusTestState.Messages = @()
+$null = & $scriptPath -Status Online
+$summary = $statusTestState.Messages -join "`n"
+Assert-True ($summary -match 'Latest installed CBS update\s+2024-02-13' -and $summary -match 'Monthly security baseline\s+Unavailable \(Simulated release history failure\)') 'An online lookup failure must preserve local status and report an unavailable baseline.'
+Assert-True ($statusTestState.ReleaseRequests[-1] -like '*/release-information') 'Windows 10 status must use the Microsoft Windows 10 release history.'
 
 $before = $statusTestState.ComCalls
 Assert-Throws { & $scriptPath -Status invalid }
