@@ -27,10 +27,9 @@ With no arguments, the script prints a short usage message and exits.
 Detailed arguments and usage examples follow.
 
 .PARAMETER Status
-Show reboot, installation history, and pending update information.
-Status includes the active OS build, matching installed CBS cumulative package,
-and the last cumulative installation attempt tracked by this Helper.
+Show whether this computer needs an update or restart and what to do next.
 Status defaults to Online, which also checks Microsoft's monthly security baseline.
+Add -Debug for the active OS build, CBS verification, and update history details.
 Pending update scans time out after 120 seconds online or 30 seconds offline.
 Offline uses cached update information and lists
 only updates already downloaded. Online scans the configured Windows Update
@@ -324,16 +323,15 @@ function Get-WuHiddenSecurityWarnings($Searcher) {
     try {
         $result = $Searcher.Search("IsInstalled=0 and IsHidden=1 and Type='Software'")
         if ([int]$result.ResultCode -ne 2) {
-            Write-Output "Hidden security/critical update check incomplete ($(Get-DescrFromResultCode $result.ResultCode), ResultCode $($result.ResultCode))."
-            return
+            throw "Hidden update search returned $($result.ResultCode): $(Get-DescrFromResultCode $result.ResultCode)."
         }
         foreach ($update in $result.Updates) {
             if (Test-WuSecurityOrCriticalUpdate $update) {
-                Write-Output "Hidden, uninstalled security or critical update: $($update.Title)"
+                [pscustomobject]@{ Message = "Hidden security or critical update needs review: $($update.Title)"; Detail = $null }
             }
         }
     } catch {
-        Write-Output "Hidden security/critical update check failed: $($_.Exception.Message)"
+        [pscustomobject]@{ Message = 'Could not check for hidden security or critical updates.'; Detail = $_.Exception.Message }
     }
 }
 
@@ -496,21 +494,22 @@ function Set-WuCumulativeEvidence($Attempt, $System, [array]$Packages, [string]$
     }
 }
 
-function Write-WuCumulativeAttemptStatus($Attempt) {
-    Write-Host "  Tracked cumulative attempt  $($Attempt.KB) ($($Attempt.State))"
-    Write-Host "    Attempt started (UTC)      $($Attempt.StartedUtc)"
-    Write-Host "    Windows Update Agent      $($Attempt.WuaResult), HRESULT $($Attempt.WuaHResult), reboot required $($Attempt.RequiresReboot)"
-    Write-Host "    Build before install       $($Attempt.BeforeBuild)"
-    Write-Host "    Boot before install (UTC) $($Attempt.BeforeBootUtc)"
+function Write-WuCumulativeAttemptStatus($Attempt, [switch]$Diagnostic) {
+    $style = if ($Diagnostic) { @{ ForegroundColor = 'Gray' } } else { @{} }
+    Write-Host "  Tracked cumulative attempt  $($Attempt.KB) ($($Attempt.State))" @style
+    Write-Host "    Attempt started (UTC)      $($Attempt.StartedUtc)" @style
+    Write-Host "    Windows Update Agent      $($Attempt.WuaResult), HRESULT $($Attempt.WuaHResult), reboot required $($Attempt.RequiresReboot)" @style
+    Write-Host "    Build before install       $($Attempt.BeforeBuild)" @style
+    Write-Host "    Boot before install (UTC) $($Attempt.BeforeBootUtc)" @style
     $expected = if ($Attempt.ExpectedBuild) { $Attempt.ExpectedBuild } else { 'Unavailable from Microsoft release history' }
-    Write-Host "    Expected active build     $expected"
+    Write-Host "    Expected active build     $expected" @style
     if ($Attempt.CheckedUtc) {
-        Write-Host "    Verification time (UTC)   $($Attempt.CheckedUtc)"
-        Write-Host "    Build at verification     $($Attempt.ObservedBuild)"
-        Write-Host "    Boot at verification (UTC) $($Attempt.ObservedBootUtc)"
-        Write-Host "    CBS at verification       $($Attempt.CbsEvidence)"
+        Write-Host "    Verification time (UTC)   $($Attempt.CheckedUtc)" @style
+        Write-Host "    Build at verification     $($Attempt.ObservedBuild)" @style
+        Write-Host "    Boot at verification (UTC) $($Attempt.ObservedBootUtc)" @style
+        Write-Host "    CBS at verification       $($Attempt.CbsEvidence)" @style
     }
-    Write-Host "    Verification explanation  $($Attempt.Explanation)"
+    Write-Host "    Verification explanation  $($Attempt.Explanation)" @style
 }
 
 function Invoke-WuCumulativeVerification([switch]$WaitForServicing) {
@@ -591,33 +590,33 @@ function Complete-WuCumulativeAttempts {
 }
 
 function Show-WuCumulativeVerificationStatus {
-    Write-Host '  OS cumulative update verification'
+    Write-Host '  OS cumulative update verification' -ForegroundColor Gray
     try {
         $system = Get-WuCumulativeSystem
-        Write-Host "    Current active build      $($system.Build)"
+        Write-Host "    Current active build      $($system.Build)" -ForegroundColor Gray
         if ($system.Supported) {
             $package = Get-WuCbsCumulativePackages | Where-Object { $_.Build -eq $system.Build -and $_.State -eq 'Installed' } | Select-Object -First 1
             if ($package) {
-                Write-Host "    Current CBS package       Installed ($($package.Name))"
-                Write-Host '    Current build verification Verified against the matching installed CBS cumulative package.'
+                Write-Host "    Current CBS package       Installed ($($package.Name))" -ForegroundColor Gray
+                Write-Host '    Current build verification Verified against the matching installed CBS cumulative package.' -ForegroundColor Gray
             } else {
-                Write-Host '    Current CBS package       CBS has no Installed cumulative package matching the active build.'
-                Write-Host '    Current build verification Unverified by CBS.'
+                Write-Host '    Current CBS package       CBS has no Installed cumulative package matching the active build.' -ForegroundColor Gray
+                Write-Host '    Current build verification Unverified by CBS.' -ForegroundColor Gray
             }
         } else {
-            Write-Host '    Current build verification Scope is Windows Server 2022 LTSC x64.'
+            Write-Host '    CBS build verification is available for Windows Server 2022 LTSC x64.' -ForegroundColor Gray
         }
-    } catch { Write-Host "    Current build verification Unavailable ($($_.Exception.Message))" }
+    } catch { Write-Host "    Current build verification Unavailable ($($_.Exception.Message))" -ForegroundColor Gray }
 
     try {
         $last = Read-WuCumulativeAttempts | Sort-Object StartedUtc -Descending | Select-Object -First 1
-        if ($last) { Write-WuCumulativeAttemptStatus $last }
-        else { Write-Host '  Tracked cumulative attempt  The Helper has no recorded cumulative install attempt.' }
-    } catch { Write-Warning "Cumulative verification history unavailable. $($_.Exception.Message)" }
+        if ($last) { Write-WuCumulativeAttemptStatus $last -Diagnostic }
+        else { Write-Host '  Tracked cumulative attempt  The Helper has no recorded cumulative install attempt.' -ForegroundColor Gray }
+    } catch { Write-Host "    Cumulative verification history unavailable. $($_.Exception.Message)" -ForegroundColor Gray }
 }
 
 # Status checks adapted from GetComputerHealth's HealthTest-WindowsUpdates.ps1.
-function Write-WuInstalledUpdateAge([datetime]$Now) {
+function Write-WuInstalledUpdateAge([datetime]$Now, [switch]$ShowDetails) {
     try {
         $lastInstalled = $null
         foreach ($hotfix in Get-HotFix -ErrorAction Stop) {
@@ -628,13 +627,14 @@ function Write-WuInstalledUpdateAge([datetime]$Now) {
         }
         if ($null -eq $lastInstalled) { throw 'No installed CBS update has a usable installation date.' }
         $age = [math]::Floor(($Now - $lastInstalled).TotalDays)
-        Write-Host ('  Latest installed CBS update {0:yyyy-MM-dd} ({1} days ago)' -f $lastInstalled, $age)
+        Write-Host ('  Last installed Windows OS update: {0:yyyy-MM-dd} ({1} days ago).' -f $lastInstalled, $age) -ForegroundColor White
     } catch {
-        Write-Host "  Latest installed CBS update Unavailable ($($_.Exception.Message))"
+        Write-Host '  Last installed Windows OS update: Date unavailable.' -ForegroundColor White
+        if ($ShowDetails) { Write-Host "    CBS inventory: $($_.Exception.Message)" -ForegroundColor Gray }
     }
 }
 
-function Write-WuMonthlySecurityBaseline([datetime]$Now) {
+function Show-WuMonthlySecurityBaseline([datetime]$Now, [switch]$ShowDetails) {
     try {
         $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
         if (-not $os.CurrentBuildNumber -or $null -eq $os.UBR -or -not $os.InstallationType) {
@@ -660,31 +660,32 @@ function Write-WuMonthlySecurityBaseline([datetime]$Now) {
         }
         $latest = $releases[0]
         if ($latest.PublishedDate -gt $Now.ToUniversalTime()) { throw 'The Microsoft baseline has a future publication date.' }
+        if ($ShowDetails) {
+            Write-Host ('    Build comparison: installed {0}, security baseline {1} ({2}, {3:yyyy-MM-dd}).' -f $installed, $latest.Build, $latest.KB, $latest.PublishedDate) -ForegroundColor Gray
+        }
         if ($installed -lt $latest.Build) {
             $firstMissing = $releases | Where-Object Build -gt $installed | Sort-Object PublishedDate | Select-Object -First 1
-            Write-Host ('  Monthly security baseline   Behind: installed {0}, latest {1} ({2}), gap since {3:yyyy-MM-dd}' -f $installed, $latest.Build, $latest.KB, $firstMissing.PublishedDate)
-        } else {
-            Write-Host ('  Monthly security baseline   Met: installed {0}, published baseline {1} ({2:yyyy-MM-dd})' -f $installed, $latest.Build, $latest.PublishedDate)
+            Write-Host ('  Monthly security update: This PC has been behind since {0:yyyy-MM-dd}. Review {1}.' -f $firstMissing.PublishedDate, $latest.KB) -ForegroundColor Yellow
+            return 'Behind'
         }
+        Write-Host '  Monthly security update: This PC meets the latest Microsoft security baseline.' -ForegroundColor Green
+        return 'Met'
     } catch {
-        Write-Host "  Monthly security baseline   Unavailable ($($_.Exception.Message))"
+        Write-Host '  Monthly security update: Could not verify this PC against Microsoft release history.' -ForegroundColor Yellow
+        if ($ShowDetails) { Write-Host "    Release history: $($_.Exception.Message)" -ForegroundColor Gray }
+        return 'Unavailable'
     }
 }
 
-function Show-WuStatusSummary {
-    param([string]$Mode, $Searcher)
-
-    $now = Get-Date
-    Write-Host "Windows Update status on $($env:COMPUTERNAME) ($Mode)"
+function Show-WuStatusDetails([datetime]$Now, [string]$Mode) {
+    Write-Host '  Diagnostic details' -ForegroundColor Gray
     try {
         $boot = (Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop).LastBootUpTime
         $uptime = $now.ToUniversalTime() - $boot.ToUniversalTime()
-        Write-Host ('  Last reboot                 {0:yyyy-MM-dd HH:mm:ss} ({1}d {2}h ago, local time)' -f $boot, $uptime.Days, $uptime.Hours)
+        Write-Host ('  Last reboot                 {0:yyyy-MM-dd HH:mm:ss} ({1}d {2}h ago, local time)' -f $boot, $uptime.Days, $uptime.Hours) -ForegroundColor Gray
     } catch {
-        Write-Host "  Last reboot                 Unavailable ($($_.Exception.Message))"
+        Write-Host "  Last reboot                 Unavailable ($($_.Exception.Message))" -ForegroundColor Gray
     }
-    $reboot = if (Test-RebootPending) { 'Yes' } else { 'No' }
-    Write-Host "  Update reboot pending       $reboot"
     Show-WuCumulativeVerificationStatus
 
     try {
@@ -696,27 +697,20 @@ function Show-WuStatusSummary {
             $scanHours = [math]::Floor(($now.ToUniversalTime() - $scanUtc).TotalHours)
             $scanText = '{0:yyyy-MM-dd HH:mm:ss} ({1}h ago, local time)' -f $scanUtc.ToLocalTime(), $scanHours
         }
-        Write-Host "  Last successful auto scan   $scanText"
+        Write-Host "  Last successful auto scan   $scanText" -ForegroundColor Gray
     } catch {
-        Write-Host "  Last successful auto scan   Unavailable ($($_.Exception.Message))"
+        Write-Host "  Last successful auto scan   Unavailable ($($_.Exception.Message))" -ForegroundColor Gray
     }
 
     try {
-        $lastInstall = Get-WindowsUpdateHistory -Searcher $Searcher -MaxResults 1 -SuccessfulInstallOnly -ErrorAction Stop
+        $lastInstall = Get-WindowsUpdateHistory -Searcher (New-WuStatusSearcher $Mode) -MaxResults 1 -SuccessfulInstallOnly -ErrorAction Stop
         if ($lastInstall) {
-            Write-Host ('  Last WUA-reported install success {0:yyyy-MM-dd HH:mm:ss}  {1}' -f $lastInstall.Date, $lastInstall.Title)
+            Write-Host ('  Last WUA-reported install success {0:yyyy-MM-dd HH:mm:ss}  {1}' -f $lastInstall.Date, $lastInstall.Title) -ForegroundColor Gray
         } else {
-            Write-Host '  Last WUA-reported install success No matching history entry'
+            Write-Host '  Last WUA-reported install success No matching history entry' -ForegroundColor Gray
         }
     } catch {
-        Write-Host "  Last WUA-reported install success Unavailable ($($_.Exception.Message))"
-    }
-
-    Write-WuInstalledUpdateAge -Now $now
-    if ($Mode -eq 'Offline') {
-        Write-Host '  Monthly security baseline   Available with -Status Online'
-    } else {
-        Write-WuMonthlySecurityBaseline -Now $now
+        Write-Host "  Last WUA-reported install success Unavailable ($($_.Exception.Message))" -ForegroundColor Gray
     }
 }
 
@@ -773,7 +767,7 @@ function Invoke-WuStatusScanProcess([string]$ScriptPath, [string]$Mode, [int]$Ti
         # A short wait lets PowerShell process Ctrl+C between calls.
         while (-not $process.WaitForExit(200)) {
             if ($elapsed.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-                throw "Windows Update Agent $Mode search did not respond within $TimeoutSeconds seconds."
+                throw [TimeoutException]::new("Windows Update Agent $Mode search did not respond within $TimeoutSeconds seconds.")
             }
         }
         if ($process.ExitCode -ne 0) {
@@ -791,16 +785,53 @@ function Invoke-WuStatusScanProcess([string]$ScriptPath, [string]$Mode, [int]$Ti
 
 function Get-WuPendingUpdateStatus {
     [CmdletBinding()]
-    param([Parameter(Mandatory=$true)][ValidateSet('Offline','Online')][string]$Mode)
+    param([Parameter(Mandatory=$true)][ValidateSet('Offline','Online')][string]$Mode, [switch]$ShowDetails)
 
-    Show-WuStatusSummary -Mode $Mode -Searcher (New-WuStatusSearcher $Mode)
+    $now = Get-Date
+    Write-Host "Windows Update check on $($env:COMPUTERNAME) ($Mode)" -ForegroundColor White
+    $rebootPending = Test-RebootPending
+    if ($rebootPending) {
+        Write-Host '  Restart required: Windows needs a restart to finish installing updates.' -ForegroundColor Yellow
+    } else {
+        Write-Host '  Restart: No update restart is pending.' -ForegroundColor Green
+    }
+    Write-WuInstalledUpdateAge -Now $now -ShowDetails:$ShowDetails
+    $baseline = if ($Mode -eq 'Online') { Show-WuMonthlySecurityBaseline -Now $now -ShowDetails:$ShowDetails }
+    else { Write-Host '  Offline check: Uses cached information and lists updates already downloaded.' -ForegroundColor White }
+    if ($ShowDetails) { Show-WuStatusDetails -Now $now -Mode $Mode }
+
     $timeout = if ($Mode -eq 'Offline') { 30 } else { 120 }
-    Write-Host "  Searching for pending updates ($Mode, timeout ${timeout}s)..."
-    $scan = Invoke-WuStatusScanProcess -ScriptPath $PSCommandPath -Mode $Mode -TimeoutSeconds $timeout
+    Write-Host "  Checking for pending updates (up to $timeout seconds). Press Ctrl+C to cancel." -ForegroundColor White
+    try { $scan = Invoke-WuStatusScanProcess -ScriptPath $PSCommandPath -Mode $Mode -TimeoutSeconds $timeout }
+    catch {
+        if ($ShowDetails) { Write-Host "    Windows Update Agent: $($_.Exception.Message)" -ForegroundColor Gray }
+        $reason = if ($_.Exception -is [TimeoutException]) { "Windows Update did not respond within $timeout seconds." }
+        else { 'Windows Update could not complete the check for pending updates.' }
+        $message = "$reason Open Windows Update on this computer and check again."
+        if ($rebootPending) { $message += ' Restart the computer first to finish installing updates.' }
+        $_.ErrorDetails = [Management.Automation.ErrorDetails]::new($message)
+        $PSCmdlet.ThrowTerminatingError($_)
+    }
+
+    $count = $scan.Updates.Count
+    $label = if ($Mode -eq 'Offline') { 'Downloaded updates waiting to install' } else { 'Pending updates' }
+    $color = if ($count) { 'Yellow' } else { 'White' }
+    Write-Host "  ${label}: $count ($($scan.SecurityCount) security or critical)." -ForegroundColor $color
+    foreach ($warning in $scan.Warnings) {
+        Write-Warning $warning.Message
+        if ($ShowDetails -and $warning.Detail) { Write-Host "    $($warning.Detail)" -ForegroundColor Gray }
+    }
+
+    $nextStep = if ($rebootPending) { 'Arrange a restart, then check for updates again.' }
+    elseif ($baseline -eq 'Behind' -or $scan.SecurityCount) { 'Review the pending security updates.' }
+    elseif ($scan.Warnings.Count) { 'Review the update warnings above before closing this check.' }
+    elseif ($count) { 'Review the pending updates listed below.' }
+    elseif ($Mode -eq 'Offline') { 'Run -Status Online for a full update check.' }
+    elseif ($baseline -ne 'Met') { 'Verify the monthly Windows security update before closing this check.' }
+
+    if ($nextStep) { Write-Host "  Next step: $nextStep" -ForegroundColor Yellow }
+    else { Write-Host '  No update action needed. The online check found no pending updates and the security baseline is current.' -ForegroundColor Green }
     $scan.Updates
-    $scope = if ($Mode -eq 'Offline') { 'downloaded, cached' } else { 'online' }
-    Write-Host "  Visible pending updates     $($scan.Updates.Count) ($($scan.SecurityCount) security or critical; $scope)"
-    foreach ($warning in $scan.Warnings) { Write-Warning $warning }
 }
 
 function Test-RebootPending {
@@ -2929,7 +2960,7 @@ if ($PSCmdlet.ParameterSetName -eq 'StatusScan') {
 
 # Status must exit before logging, task cleanup, or any update/reboot operations.
 if ($PSCmdlet.ParameterSetName -eq 'Status') {
-    Get-WuPendingUpdateStatus -Mode $StatusMode
+    Get-WuPendingUpdateStatus -Mode $StatusMode -ShowDetails:([bool]$PSBoundParameters['Debug'])
     return
 }
 

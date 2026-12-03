@@ -17,6 +17,7 @@ $scanProcess = $ast.Find({ param($node) $node -is [Management.Automation.Languag
 $statusScript = [scriptblock]::Create($ast.Extent.Text.Replace($scanProcess.Extent.Text, @'
 function Invoke-WuStatusScanProcess($ScriptPath, $Mode, $TimeoutSeconds) {
     $statusTestState.Timeouts += $TimeoutSeconds
+    if ($statusTestState.SearchTimedOut) { throw [TimeoutException]::new('Simulated timeout') }
     Get-WuStatusScan $Mode
 }
 '@))
@@ -83,7 +84,20 @@ function Remove-Item { Fail-SideEffect }
 function Start-Service { Fail-SideEffect }
 function Add-Type { Fail-SideEffect }
 function shutdown.exe { Fail-SideEffect }
-function Write-Host { param($Object, $ForegroundColor) $statusTestState.Messages += [string]$Object }
+function Write-Host {
+    param($Object, $ForegroundColor)
+    $statusTestState.Messages += [string]$Object
+    $statusTestState.Output += [pscustomobject]@{ Text = [string]$Object; Color = $ForegroundColor }
+}
+function Assert-Line($Pattern, $Color) {
+    $matching = $statusTestState.Output | Where-Object { $_.Text -match $Pattern -and $_.Color -eq $Color }
+    Assert-True ([bool]$matching) "Expected a $Color line matching '$Pattern'."
+}
+function Test-Path {
+    param([string]$Path, [string]$LiteralPath)
+    if ($Path -like '*WindowsUpdate*RebootRequired') { return $statusTestState.RebootPending }
+    return $false
+}
 
 $statusTestState.Build = '20348'
 $statusTestState.Revision = 9400
@@ -106,6 +120,10 @@ $statusTestState.ReleaseHtml = @'
 $statusTestState.ComCalls = 0
 $statusTestState.SideEffects = 0
 $statusTestState.Messages = @()
+$statusTestState.Output = @()
+$statusTestState.RebootPending = $false
+$statusTestState.SearchTimedOut = $false
+$statusTestState.HiddenUpdates = @()
 $statusTestState.Searches = @()
 $statusTestState.Timeouts = @()
 $statusTestState.SearchFailure = $false
@@ -126,7 +144,7 @@ $statusTestState.Searcher | Add-Member ScriptMethod Search {
     $statusTestState.Searches += [pscustomobject]@{ Online = $this.Online; Criteria = $Criteria }
     if ($statusTestState.SearchFailure) { throw 'Simulated scan failure' }
     if ($Criteria -eq "IsInstalled=0 and IsHidden=1 and Type='Software'") {
-        return [pscustomobject]@{ ResultCode = 2; Updates = @() }
+        return [pscustomobject]@{ ResultCode = 2; Updates = $statusTestState.HiddenUpdates }
     }
     [pscustomobject]@{ ResultCode = $statusTestState.ResultCode; Updates = $statusTestState.Collection }
 }
@@ -139,12 +157,14 @@ Assert-True ($offline.Count -eq 2 -and ($offline.UpdateID -join ',') -eq 'downlo
 Assert-True (-not $statusTestState.Searches[0].Online) 'Offline must not scan online.'
 Assert-True ($offline[0].Downloaded -is [bool] -and $offline[0].KB -eq '123, 456' -and $offline[1].KB -eq '') 'Return usable objects, including multiple or absent KB IDs.'
 Assert-True ($statusTestState.ReleaseRequests.Count -eq 0) 'Offline must not request release history.'
-$summary = $statusTestState.Messages -join "`n"
-Assert-True ($summary -match 'Latest installed CBS update\s+2024-02-13' -and $summary -match 'Available with -Status Online') 'Offline reports the latest CBS update date and how to get the baseline.'
-$statusTestState.Messages = @()
+Assert-Line 'Last installed Windows OS update: 2024-02-13' White
+Assert-Line 'Restart: No update restart is pending' Green
+Assert-Line 'Downloaded updates waiting to install: 2' Yellow
+$statusTestState.Output = @()
 $online = @(& $statusScript -Status ONLINE)
-$summary = $statusTestState.Messages -join "`n"
-Assert-True ($summary -match 'Behind: installed 20348\.9400, latest 20348\.10000 \(KB1234568\), gap since 2024-01-09') 'Use the latest B build and the first missing release, excluding previews and Hotpatch.'
+Assert-Line 'Monthly security update: This PC has been behind since 2024-01-09. Review KB1234568' Yellow
+Assert-Line 'Next step: Review the pending security updates' Yellow
+Assert-True (-not ($statusTestState.Output | Where-Object Text -Match 'Diagnostic details|Build comparison')) 'Default status should omit diagnostic details.'
 Assert-True ($statusTestState.ReleaseRequests[0] -like '*/windows-server-release-info') 'Server status must use the Microsoft Server release history.'
 Assert-True ($online.Count -eq 3 -and -not $online[1].Downloaded) 'Online must return downloaded and undownloaded updates.'
 Assert-True $statusTestState.Searches[1].Online 'Online must scan online.'
@@ -160,8 +180,12 @@ foreach ($search in $statusTestState.Searches) {
 }
 
 $statusTestState.Collection.Count = 0
+$statusTestState.Output = @()
 $empty = @(& $statusScript -Status Offline)
-Assert-True ($empty.Count -eq 0 -and $statusTestState.Messages[-1] -match 'Visible pending updates\s+0') 'Empty results must produce no data objects and a clear message.'
+Assert-True ($empty.Count -eq 0) 'Empty results must produce no data objects.'
+Assert-Line 'Downloaded updates waiting to install: 0' White
+Assert-Line 'Next step: Run -Status Online' Yellow
+Assert-True (-not ($statusTestState.Output | Where-Object Text -Match 'No update action needed')) 'Empty cached results must not be reported as current.'
 $statusTestState.Collection.Count = $statusTestState.Updates.Count
 foreach ($code in @(3, 4, 5)) {
     $statusTestState.ResultCode = $code
@@ -169,28 +193,56 @@ foreach ($code in @(3, 4, 5)) {
 }
 $statusTestState.ResultCode = 2
 $statusTestState.SearchFailure = $true
-Assert-Throws { & $statusScript -Status Offline }
+$failure = $null
+try { $null = & $statusScript -Status Offline -Debug } catch { $failure = $_ }
+Assert-True ($failure -and $failure.ErrorDetails.Message -match 'Open Windows Update on this computer and check again') 'A failed check should terminate with a practical next step on the error stream.'
+Assert-Line 'Windows Update Agent:.*Simulated scan failure' Gray
 $statusTestState.SearchFailure = $false
+$statusTestState.SearchTimedOut = $true
+$failure = $null
+try { $null = & $statusScript -Status } catch { $failure = $_ }
+Assert-True ($failure -and $failure.ErrorDetails.Message -match 'did not respond within 120 seconds') 'A timeout should explain how long Windows Update was given.'
+$statusTestState.SearchTimedOut = $false
 $null = & $statusScript -Status
 Assert-True $statusTestState.Searches[-1].Online 'Bare -Status defaults to the online status mode.'
 
 $statusTestState.InstallationType = 'Client'
 $statusTestState.Build = '26200'
 $statusTestState.Revision = 10000
+$statusTestState.Collection.Count = 0
 $statusTestState.HotFixFailure = $true
-$statusTestState.Messages = @()
-$null = & $statusScript -Status Online
-$summary = $statusTestState.Messages -join "`n"
-Assert-True ($summary -match 'Latest installed CBS update Unavailable \(Simulated CBS inventory failure\)' -and $summary -match 'Met: installed 26200\.10000') 'A CBS read failure must not block the online baseline.'
+$statusTestState.Output = @()
+$null = & $statusScript -Status Online -Debug
+Assert-Line 'CBS inventory: Simulated CBS inventory failure' Gray
+Assert-Line 'Build comparison: installed 26200\.10000' Gray
+Assert-Line 'Monthly security update: This PC meets the latest Microsoft security baseline' Green
+Assert-Line 'No update action needed' Green
 Assert-True ($statusTestState.ReleaseRequests[-1] -like '*/windows11-release-information') 'Windows 11 status must use the Microsoft Windows 11 release history.'
+
+$statusTestState.HiddenUpdates = @([pscustomobject]@{
+    Title = 'KB1234568'; Categories = @([pscustomobject]@{ CategoryID = '0fa1201d-4330-4fa8-8ae9-b877473b6441' })
+})
+$statusTestState.Output = @()
+$null = & $statusScript -Status Online -WarningVariable hiddenWarnings -WarningAction SilentlyContinue
+Assert-True ([bool]($hiddenWarnings -match 'Hidden security or critical update needs review: KB1234568')) 'A hidden security update must be reported on the warning stream.'
+Assert-Line 'Next step: Review the update warnings' Yellow
+$statusTestState.HiddenUpdates = @()
+
+$statusTestState.RebootPending = $true
+$statusTestState.Output = @()
+$null = & $statusScript -Status Online
+Assert-Line 'Restart required' Yellow
+Assert-Line 'Next step: Arrange a restart' Yellow
+$statusTestState.RebootPending = $false
 
 $statusTestState.Build = '19045'
 $statusTestState.HotFixFailure = $false
 $statusTestState.ReleaseFailure = $true
-$statusTestState.Messages = @()
+$statusTestState.Output = @()
 $null = & $statusScript -Status Online
-$summary = $statusTestState.Messages -join "`n"
-Assert-True ($summary -match 'Latest installed CBS update\s+2024-02-13' -and $summary -match 'Monthly security baseline\s+Unavailable \(Simulated release history failure\)') 'An online lookup failure must preserve local status and report an unavailable baseline.'
+Assert-Line 'Last installed Windows OS update: 2024-02-13' White
+Assert-Line 'Monthly security update: Could not verify' Yellow
+Assert-Line 'Next step: Verify the monthly Windows security update' Yellow
 Assert-True ($statusTestState.ReleaseRequests[-1] -like '*/release-information') 'Windows 10 status must use the Microsoft Windows 10 release history.'
 
 $before = $statusTestState.ComCalls
