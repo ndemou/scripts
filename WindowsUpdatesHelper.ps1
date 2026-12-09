@@ -2765,7 +2765,11 @@ function Invoke-InstallPhase {
             Write-DbgDump -Json -Label "The Updates" -Obj (Get-DbgUpdateSnapshot $searchResults.Updates)
         } elseif ($searchCompleted) {
             Write-Host "$(Get-Date) No visible updates offered by Windows Update." -ForegroundColor Green
-            Write-WuHiddenSecurityUpdates $Searcher
+            foreach ($warning in (Get-WuHiddenSecurityWarnings $Searcher)) {
+                $message = $warning.Message
+                if ($warning.Detail) { $message += " $($warning.Detail)" }
+                Write-Warning $message
+            }
         }
         Write-Host ""
         return $searchResults

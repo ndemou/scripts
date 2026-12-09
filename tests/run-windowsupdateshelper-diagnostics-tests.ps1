@@ -81,4 +81,42 @@ Assert-True ($dump.OS -eq 'unavailable') 'Expected an unavailable marker after a
 Assert-True ($dump.PID -eq $PID -and $dump.PSVersion -eq $PSVersionTable.PSVersion.ToString()) 'Expected remaining diagnostics after a registry error.'
 Write-Host 'PASS    Registry errors remain non-fatal and preserve the remaining diagnostics.'
 
-Write-Host 'All 3 WindowsUpdatesHelper diagnostic tests passed.' -ForegroundColor Green
+foreach ($name in @('Invoke-WuSearchAndDisplayPart', 'Get-WuHiddenSecurityWarnings', 'Test-WuSecurityOrCriticalUpdate', 'Write-WuStatusCheckpoint')) {
+  $definition = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+  }, $true)
+  . ([scriptblock]::Create($definition.Extent.Text))
+}
+$XXX_StatusTrace = $false
+$visibleResult = [pscustomobject]@{ ResultCode = 2; Updates = @() }
+$hiddenUpdate = [pscustomobject]@{
+  Title = 'KB1234568'
+  Categories = @([pscustomobject]@{ CategoryID = '0fa1201d-4330-4fa8-8ae9-b877473b6441' })
+}
+$searcher = [pscustomobject]@{
+  Online = $true
+  ServerSelection = 0
+  ServiceID = [guid]::Empty
+  VisibleResult = $visibleResult
+  HiddenResult = [pscustomobject]@{ ResultCode = 2; Updates = @($hiddenUpdate) }
+}
+$searcher | Add-Member ScriptMethod Search {
+  param($Criteria)
+  if ($Criteria -match 'IsHidden=0') { return $this.VisibleResult }
+  if ($null -eq $this.HiddenResult) { throw 'Simulated hidden search failure' }
+  $this.HiddenResult
+}
+
+$result = @(Invoke-WuSearchAndDisplayPart -Searcher $searcher -WarningVariable hiddenWarnings -WarningAction SilentlyContinue)
+Assert-True ($result.Count -eq 1 -and $result[0] -eq $visibleResult) 'Install must receive only the original visible search result.'
+Assert-True ([bool]($hiddenWarnings -match 'Hidden security or critical update needs review: KB1234568')) 'Install must warn about a hidden security update when no visible updates are offered.'
+Write-Host 'PASS    Empty visible install scan reports hidden security updates.'
+
+$searcher.HiddenResult = $null
+$result = @(Invoke-WuSearchAndDisplayPart -Searcher $searcher -WarningVariable hiddenWarnings -WarningAction SilentlyContinue)
+Assert-True ($result.Count -eq 1 -and $result[0] -eq $visibleResult) 'A hidden search failure must preserve the visible search result.'
+Assert-True ([bool]($hiddenWarnings -match 'Could not check for hidden security or critical updates.*Simulated hidden search failure')) 'Install must report hidden search failures on the warning stream.'
+Write-Host 'PASS    Hidden search errors warn and preserve install scan results.'
+
+Write-Host 'All 5 WindowsUpdatesHelper diagnostic tests passed.' -ForegroundColor Green
