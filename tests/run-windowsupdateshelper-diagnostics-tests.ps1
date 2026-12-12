@@ -81,7 +81,7 @@ Assert-True ($dump.OS -eq 'unavailable') 'Expected an unavailable marker after a
 Assert-True ($dump.PID -eq $PID -and $dump.PSVersion -eq $PSVersionTable.PSVersion.ToString()) 'Expected remaining diagnostics after a registry error.'
 Write-Host 'PASS    Registry errors remain non-fatal and preserve the remaining diagnostics.'
 
-foreach ($name in @('Invoke-WuSearchAndDisplayPart', 'Get-WuHiddenSecurityWarnings', 'Test-WuSecurityOrCriticalUpdate', 'Write-WuStatusCheckpoint')) {
+foreach ($name in @('Invoke-WuSearchAndDisplayPart', 'Get-WuHiddenSecurityWarnings', 'Test-WuSecurityOrCriticalUpdate', 'Write-WuStatusCheckpoint', 'Get-DbgUpdateSnapshot', 'Get-DbgOutSafe')) {
   $definition = $ast.Find({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -119,4 +119,19 @@ Assert-True ($result.Count -eq 1 -and $result[0] -eq $visibleResult) 'A hidden s
 Assert-True ([bool]($hiddenWarnings -match 'Could not check for hidden security or critical updates.*Simulated hidden search failure')) 'Install must report hidden search failures on the warning stream.'
 Write-Host 'PASS    Hidden search errors warn and preserve install scan results.'
 
-Write-Host 'All 5 WindowsUpdatesHelper diagnostic tests passed.' -ForegroundColor Green
+# Run the installer's partition loop with in-memory updates and the documented WUA impact values.
+$partition = $install.Body.EndBlock.Statements | Where-Object {
+  $_ -is [System.Management.Automation.Language.ForEachStatementAst] -and $_.Condition.Extent.Text -eq '$pool'
+}
+$pool = foreach ($impact in 0, 1, 2, 2) {
+  [pscustomobject]@{ EulaAccepted = $true; KBArticleIDs = @(); InstallationBehavior = [pscustomobject]@{ Impact = $impact } }
+}
+$nonExclusive = [System.Collections.ArrayList]::new()
+$exclusive = @()
+. ([scriptblock]::Create($partition.Extent.Text))
+Assert-True (($nonExclusive.InstallationBehavior.Impact -join ',') -eq '0,1') 'Normal and minor updates must share the batch.'
+Assert-True (($exclusive.InstallationBehavior.Impact -join ',') -eq '2,2') 'Each exclusive update must go to the individual installation path.'
+Assert-True (((Get-DbgUpdateSnapshot $pool).Exclusive -join ',') -eq 'False,False,True,True') 'Debug output must report the same exclusive flags as the installer.'
+Write-Host 'PASS    Installation batching and diagnostics use WUA installation impact.'
+
+Write-Host 'All 6 WindowsUpdatesHelper diagnostic tests passed.' -ForegroundColor Green

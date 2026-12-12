@@ -212,12 +212,9 @@ INTERNAL: the original, fixed one-hour deadline for -RebootAt continuations.
  - The 60-second shutdown countdown implies /f. Immediate -Reboot mode
    retains a second attempt after five minutes; -RebootAt has no forced fallback.
 
-If an update (e.g. Servicing Stack) installs and immediately requires a reboot; subsequent updates will fail with 0x80240030 until reboot. If such failures are detected and the script was run with -Reboot or -RebootAnyway,
-  the script will ensure continuation of installations after the reboot like this:
-  - Create a temporary scheduled task that runs this script again
-    at startup with -XXX_ResumeAfterReboot.
-  - On that second automated run with -XXX_ResumeAfterReboot: The startup 
-    task is removed and the script continues as normal (install + maybe reboot).
+When some updates succeed and others fail or report errors, the script recommends
+another install run if WUA requests a reboot or Windows newly reports one pending.
+If the script initiates that reboot, it can schedule a startup task to retry installation.
 
 ## Logging
 Logs everything to `WindowsUpdateHelper-YYYY-MM-DD.log`
@@ -1358,7 +1355,7 @@ Produces one psCustomObject:
   RebootAtUntil          : Fixed deadline for scheduled-reboot continuations.
   XXX_ResumeAfterReboot  : Echo of internal continuation switch.
   BestToRerunAfterReboot : True when another run after reboot is advised.
-  Has80240030            : True when any result has HResult 0x80240030.
+  Has80240030            : True when WUA reports an invalid proxy server list.
   HasFailures            : True when any result failed or had errors.
   HasSuccesses           : True when any result succeeded.
   FailedOrErrorResults   : Subset of result objects with failures/errors.
@@ -1409,17 +1406,11 @@ function Get-WuRebootPlan {
     $failedOrErrorResults=$AllUpdateResults | Where-Object { $_.ResultCode -in @('Failed','SucceededWithErrors') }
     $successfulResults=$AllUpdateResults | Where-Object { $_.ResultCode -eq 'Succeeded' }
   }
-  $has80240030=$false
-  if($AllUpdateResults -and $AllUpdateResults.Count -gt 0){
-    $has80240030=(($AllUpdateResults | Where-Object { $_.HResult -eq '0x80240030' } | Measure-Object).Count -gt 0)
-  }
   $hasFailures=(@($failedOrErrorResults)).Count -gt 0
   $hasSuccesses=(@($successfulResults)).Count -gt 0
 
-  $bestToRerunAfterReboot=$has80240030 -or (
-    $InstalledSomething -and $hasSuccesses -and $hasFailures -and (
-      ((-not $RebootPendingAtStart) -and $RebootPendingAtEnd) -or $WuaRequestsReboot
-    )
+  $bestToRerunAfterReboot=$InstalledSomething -and $hasSuccesses -and $hasFailures -and (
+    ((-not $RebootPendingAtStart) -and $RebootPendingAtEnd) -or $WuaRequestsReboot
   )
 
   $initiateReboot=$false
@@ -1438,7 +1429,7 @@ function Get-WuRebootPlan {
     RebootAtUntil=$RebootAtUntil
     XXX_ResumeAfterReboot=[bool]$XXX_ResumeAfterReboot
     BestToRerunAfterReboot=[bool]$bestToRerunAfterReboot
-    Has80240030=[bool]$has80240030
+    Has80240030=[bool]($AllUpdateResults | Where-Object HResult -eq '0x80240030')
     HasFailures=[bool]$hasFailures
     HasSuccesses=[bool]$hasSuccesses
     FailedOrErrorResults=$failedOrErrorResults
@@ -1467,6 +1458,10 @@ None.
 function Invoke-WuApplyRebootPlan {
   [CmdletBinding()]
   param([Parameter(Mandatory=$true)]$Plan,[Parameter()][AllowNull()][string]$ScriptPath,[Parameter(Mandatory=$true)][string]$FlagFilePath)
+
+  if($Plan.Has80240030){
+    Write-Host "  [Signal] Windows Update reported 0x80240030 (WU_E_INVALID_PROXY_SERVER). Check the format of the proxy server list." -ForegroundColor Yellow
+  }
 
   # Scheduled reboots and their continuations never use the legacy fallback.
   if($Plan.RebootAt -or $Plan.RebootAtUntil -ne [datetimeoffset]::MinValue){
@@ -1531,9 +1526,6 @@ function Invoke-WuApplyRebootPlan {
   }
   if($Plan.InstalledSomething -and $Plan.HasSuccesses){
     Write-Host "  [Signal] WUA reported success for at least one update. See cumulative verification for the final OS installation result." -ForegroundColor Green
-  }
-  if($Plan.Has80240030){
-    Write-Host "  [Signal] At least one update failed with 0x80240030 (reboot typically required before more installs can continue)." -ForegroundColor Yellow
   }
   if($Plan.HasFailures){
     Write-Host "  [Signal] At least one update failed to install." -ForegroundColor Yellow
@@ -2046,7 +2038,7 @@ function Invoke-InstallPhase {
                 IsDownloaded = Get-DbgOutSafe { [bool]$u.IsDownloaded }
                 EulaAccepted = Get-DbgOutSafe { [bool]$u.EulaAccepted }
                 UserInput    = Get-DbgOutSafe { [bool]$u.InstallationBehavior.CanRequestUserInput }
-                Exclusive    = Get-DbgOutSafe { [bool]$u.InstallationBehavior.RequiresExclusiveHandling }
+                Exclusive    = Get-DbgOutSafe { $u.InstallationBehavior.Impact -eq 2 }
                 MaxDLSize    = Get-DbgOutSafe {
                               $vals=@()
                               $max=[decimal]$u.MaxDownloadSize
@@ -2900,7 +2892,11 @@ function Invoke-InstallPhase {
                 continue
             }
         }
-        if ($u.InstallationBehavior.RequiresExclusiveHandling) {$exclusive += $u} else {[void]$nonExclusive.Add($u)}
+        if ($u.InstallationBehavior.Impact -eq 2) { # WUA iiRequiresExclusiveHandling
+            $exclusive += $u
+        } else {
+            [void]$nonExclusive.Add($u)
+        }
     }
 
     Write-DbgDump -Json -Label "nonExclusive" -Obj (Get-DbgUpdateSnapshot $nonExclusive)

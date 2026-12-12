@@ -124,7 +124,10 @@ function New-Plan {
   param([bool]$Needed = $true, [switch]$Anyway, [string]$Schedule = '06:14', [datetimeoffset]$Until = [datetimeoffset]::MinValue)
   $script:Pending = $Needed
   $results = @()
-  if ($Needed) { $results += [pscustomobject]@{ ResultCode = 'Failed'; HResult = '0x80240030' } }
+  if ($Needed) {
+    $results += [pscustomobject]@{ ResultCode = 'Succeeded'; HResult = '0x00000000' }
+    $results += [pscustomobject]@{ ResultCode = 'Failed'; HResult = '0x80240016' }
+  }
   Get-WuRebootPlan -InstalledSomething $Needed -WuaRequestsReboot $Needed -RebootPendingAtStart $false -AllUpdateResults $results -RebootAt $Schedule -RebootAtUntil $Until -RebootAnyway:$Anyway -XXX_ResumeAfterReboot:($Until -ne [datetimeoffset]::MinValue)
 }
 
