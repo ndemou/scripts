@@ -547,6 +547,99 @@ function Wait-MainsPowerRemoval {
     Write-Host "Mains power removed."
 }
 
+function Invoke-WindowsUpdates {
+    $ErrorActionPreference = 'Stop'
+
+    Start-Service wuauserv
+    $session = New-Object -ComObject Microsoft.Update.Session
+    $searcher = $session.CreateUpdateSearcher()
+    $searcher.Online = $true
+
+    Write-Host 'Searching for updates...'
+    $search = $searcher.Search('IsInstalled=0 and IsHidden=0')
+    Write-Host "Found $($search.Updates.Count) update(s)."
+    if ($search.ResultCode -ne 2) { Write-Warning 'Update scan incomplete.' }
+
+    $downloaded = @()
+    $missing = @()
+    $download = New-Object -ComObject Microsoft.Update.UpdateColl
+
+    foreach ($u in $search.Updates) {
+        if ($u.InstallationBehavior.CanRequestUserInput) {
+            Write-Warning "Skipping interactive update: $($u.Title)"
+        } elseif ($u.IsDownloaded) {
+            $downloaded += $u
+        } else {
+            $missing += $u
+            [void]$download.Add($u)
+        }
+    }
+
+    if ($download.Count) {
+        Write-Host "Downloading $($download.Count) update(s)..."
+        $downloader = $session.CreateUpdateDownloader()
+        $downloader.Priority = 3
+        $downloader.Updates = $download
+        $result = $downloader.Download()
+        for ($i = 0; $i -lt $download.Count; $i++) {
+            $r = $result.GetUpdateResult($i)
+            Write-Host ('[Download] {0} -> {1}, 0x{2:X8}' -f $download.Item($i).Title,$r.ResultCode,$r.HResult)
+        }
+    }
+
+    $normal = New-Object -ComObject Microsoft.Update.UpdateColl
+    $exclusive = @()
+    foreach ($u in ($downloaded + $missing)) {
+        if (-not $u.IsDownloaded) {
+            Write-Warning "Not downloaded: $($u.Title)"
+            continue
+        }
+        if (-not $u.EulaAccepted) {
+            try { $u.AcceptEula() } catch {
+                Write-Warning "EULA acceptance failed: $($u.Title)"
+                continue
+            }
+        }
+        if ($u.InstallationBehavior.Impact -eq 2) {
+            $exclusive += $u
+        } else {
+            [void]$normal.Add($u)
+        }
+    }
+
+    $batches = @()
+    if ($normal.Count) { $batches += ,$normal }
+    foreach ($u in $exclusive) {
+        $one = New-Object -ComObject Microsoft.Update.UpdateColl
+        [void]$one.Add($u)
+        $batches += ,$one
+    }
+
+    $rebootRequired = $false
+    $codes = 'NotStarted','InProgress','Succeeded','SucceededWithErrors','Failed','Aborted'
+
+    foreach ($batch in $batches) {
+        Write-Host "Installing $($batch.Count) update(s)..."
+        $installer = $session.CreateUpdateInstaller()
+        $installer.ForceQuiet = $true
+        $installer.AllowSourcePrompts = $false
+        $installer.Updates = $batch
+        $result = $installer.Install()
+        $rebootRequired = $rebootRequired -or $result.RebootRequired
+
+        for ($i = 0; $i -lt $batch.Count; $i++) {
+            $r = $result.GetUpdateResult($i)
+            Write-Host ('[Install] {0} -> {1}, 0x{2:X8}' -f $batch.Item($i).Title,$codes[$r.ResultCode],$r.HResult)
+        }
+    }
+
+    if ($rebootRequired -or
+        (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or
+        (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')) {
+        Write-Warning 'Reboot required.'
+    }
+}
+
 #------------------------------------------
 # functions exposed to the IT technicians
 #
@@ -658,8 +751,7 @@ function enlShowBitlockerCmds {
 }
 
 
-#TODO Use windows update helper script
-function enlWindowsUpdates($dont_reboot){
+function enlWindowsUpdates(){
     Assert-AdministratorAccess
     Write-Output ""
     Write-host "C:\Personal: setting ACLs" -foregroundcolor gray
@@ -670,11 +762,7 @@ function enlWindowsUpdates($dont_reboot){
     Start-Process chrome
     Write-Output ""
     Write-host "Installing Windows updates if found..." -foregroundcolor gray
-    if ($dont_reboot) {
-        Get-WindowsUpdate -AutoSelectOnWebSites -AcceptAll -Install -verbose             | Out-File "c:\it\log\$(get-date -f yyyy-MM-dd_HH.mm)-WinUpdate.log" -force
-    } else {
-        Get-WindowsUpdate -AutoSelectOnWebSites -AcceptAll -Install -verbose -AutoReboot | Out-File "c:\it\log\$(get-date -f yyyy-MM-dd_HH.mm)-WinUpdate.log" -force
-    }
+    Invoke-WindowsUpdates
     Write-Output ""
 }
 
@@ -689,7 +777,6 @@ function enlInstallVendorUpdater() {
         Write-RedMessage "Please install the updater for this manufacturer manualy.`n(I don't know how to install the updater of: $manufacturer)"
     }
 }
-
 
 
 function enlBrandTests($brand='') {
