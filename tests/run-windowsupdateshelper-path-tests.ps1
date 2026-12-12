@@ -10,13 +10,28 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($helper, [ref]$null, [
 class WuPathTestDevice {
     static [string] GetTarget([string]$Name) { return '\Device\HarddiskVolume1' }
 }
-foreach ($name in 'Test-WuProtectedScriptPath', 'Show-WuUnsafeScriptPath') {
+foreach ($name in 'Test-ProtectedFilePath', 'Show-WuUnsafeScriptPath', 'Show-WuParentFolderRepair') {
     $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
-    . ([scriptblock]::Create($definition.Extent.Text.Replace('WuProtectedPathNative', 'WuPathTestDevice')))
+    . ([scriptblock]::Create($definition.Extent.Text.Replace('ProtectedFilePathNative', 'WuPathTestDevice')))
 }
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
+
+# Standalone downloads must embed the same checks, including folder creation.
+$expected = @{}
+foreach ($file in 'helpers-files.ps1', 'helpers-processes.ps1', 'Update-GetHealthCode.ps1', 'WindowsUpdatesHelper.ps1') {
+    $tree = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "..\$file"), [ref]$null, [ref]$null)
+    foreach ($name in 'Test-ProtectedFilePath', 'New-ProtectedDirectory') {
+        if ($file -eq 'WindowsUpdatesHelper.ps1' -and $name -eq 'New-ProtectedDirectory') { continue }
+        $definition = $tree.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
+        Assert-True ($null -ne $definition) "$file must embed $name."
+        $body = $definition.Extent.Text.Replace("`r", '')
+        if ($file -eq 'helpers-files.ps1') { $expected[$name] = $body }
+        Assert-True ($body -ceq $expected[$name]) "$file has a different copy of $name."
+    }
+}
+. ([scriptblock]::Create($expected['New-ProtectedDirectory']))
 
 # Supply controlled volume metadata and ACLs without changing real permissions.
 $fixture = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())))
@@ -35,16 +50,49 @@ try {
         $path = Join-Path $fixture.FullName $name
         [IO.File]::WriteAllText($path, '')
         $reason = $null
-        $protected = Test-WuProtectedScriptPath $path -FailureReason ([ref]$reason)
+        $protected = Test-ProtectedFilePath $path -FailureReason ([ref]$reason)
         Assert-True $protected "Expected to accept $name with protected ACLs. $reason"
     }
     foreach ($unsafePath in $path, $fixture.FullName) {
         $reason = $null
-        Assert-True (-not (Test-WuProtectedScriptPath $path -FailureReason ([ref]$reason))) "Accepted writable path $unsafePath."
+        $blocked = $null
+        Assert-True (-not (Test-ProtectedFilePath $path -FailureReason ([ref]$reason) -AclFailurePath ([ref]$blocked))) "Accepted writable path $unsafePath."
+        Assert-True ($blocked -eq $unsafePath) 'Remediation must identify the object that failed.'
         Assert-True ($reason.Contains($unsafePath)) "Expected the warning to identify $unsafePath."
     }
+    $unsafePath = $fixture.FullName
+    $child = Join-Path $fixture.FullName 'missing\bin'
+    try { New-ProtectedDirectory -Path $child; throw 'Created a folder under an unsafe parent.' }
+    catch { if ($_.Exception.Message -notmatch 'Unsafe permissions') { throw } }
+    Assert-True (-not (Test-Path -LiteralPath (Split-Path $child))) 'An unsafe parent must stop creation.'
     $unsafePath = ''
-    Assert-True (-not (Test-WuProtectedScriptPath $fixture.FullName)) 'A directory must not pass as a file.'
+    Assert-True (-not (Test-ProtectedFilePath $fixture.FullName)) 'A directory must not pass as a file.'
+    Assert-True (Test-ProtectedFilePath $fixture.Root.FullName -Directory) 'A protected drive root must pass.'
+    Assert-True (-not (Test-ProtectedFilePath $path -Directory)) 'A file must not pass as a directory.'
+    New-ProtectedDirectory -Path $fixture.FullName
+
+    # Exercise the actual creation APIs without needing administrator ownership.
+    # Use this test account in place of Administrators only inside the fixture.
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $testCreator = $expected['New-ProtectedDirectory'].Replace('O:BA', "O:$sid").Replace(';;;BA)', ";;;$sid)")
+    . ([scriptblock]::Create($testCreator))
+    try {
+        New-ProtectedDirectory -Path $child
+        foreach ($dir in (Split-Path $child), $child) {
+            $acl = Microsoft.PowerShell.Security\Get-Acl -LiteralPath $dir
+            Assert-True $acl.AreAccessRulesProtected "Inherited permissions on $dir."
+            $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+            Assert-True ($rules.Count -eq 2) "Unexpected ACL on $dir."
+            foreach ($id in $sid, 'S-1-5-18') {
+                $rule = $rules | Where-Object { $_.IdentityReference.Value -eq $id }
+                Assert-True ($rule.AccessControlType -eq 'Allow' -and $rule.FileSystemRights -eq 'FullControl' -and
+                    $rule.InheritanceFlags -eq 'ContainerInherit, ObjectInherit') "Missing inheritable full control for $id."
+            }
+        }
+    } finally {
+        if ([IO.Directory]::Exists($child)) { [IO.Directory]::Delete($child) }
+        if ([IO.Directory]::Exists((Split-Path $child))) { [IO.Directory]::Delete((Split-Path $child)) }
+    }
 
     # A noncanonical filename reliably fails the real startup check before any mode runs.
     $unsafeHelper = Join-Path $fixture.FullName 'unsafe%.ps1'
@@ -59,7 +107,7 @@ try {
     $fixture.Delete()
 }
 
-function Test-Menu([string[]]$Answers, [bool]$CanPrompt = $true) {
+function Test-Menu([string[]]$Answers, [bool]$CanPrompt = $true, [string]$Path = "C:\Nick's files\WindowsUpdatesHelper.ps1", [string]$Blocked = "C:\Nick's files") {
     $messages = [Collections.Generic.List[object]]::new()
     $inputQueue = [Collections.Generic.Queue[string]]::new()
     foreach ($answer in $Answers) { $inputQueue.Enqueue($answer) }
@@ -72,7 +120,7 @@ function Test-Menu([string[]]$Answers, [bool]$CanPrompt = $true) {
         Assert-True (-not ($messages | Where-Object Foreground -eq Cyan)) 'Commands must appear only after a choice.'
         $inputQueue.Dequeue()
     }
-    Show-WuUnsafeScriptPath -Path "C:\Nick's files\WindowsUpdatesHelper.ps1" -Reason 'Untrusted owner' -CanPrompt:$CanPrompt
+    Show-WuUnsafeScriptPath -Path $Path -Reason 'Untrusted owner' -AclFailurePath $Blocked -CanPrompt:$CanPrompt
     Assert-True ($inputQueue.Count -eq 0) 'The menu failed to read the expected input.'
     Assert-True (@($messages | Where-Object Text -eq 'Choice prompt').Count -eq @($Answers | Where-Object { $null -ne $_ }).Count) 'Unexpected number of prompts.'
     Assert-True ($messages[0].Foreground -eq 'White' -and $messages[0].Background -eq 'DarkRed' -and $messages[0].Text.Contains('Untrusted owner')) 'Expected a white-on-dark-red explanation.'
@@ -92,4 +140,29 @@ foreach ($choice in '1','2') {
 }
 Assert-True ([string]::IsNullOrEmpty((Test-Menu -Answers @('')))) 'Enter should exit without displaying commands.'
 Assert-True ([string]::IsNullOrEmpty((Test-Menu -CanPrompt $false))) 'Unattended runs should only report the warning.'
+
+# Simulate the recommended C:\IT\bin installation with an already protected bin folder.
+# Capture the proposed ACL in memory. Never write to the real folder.
+function Test-ParentRepair {
+    $scriptFile = 'C:\IT\bin\WindowsUpdatesHelper.ps1'
+    $before = [Security.AccessControl.DirectorySecurity]::new()
+    $before.SetSecurityDescriptorSddlForm('O:BUD:(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)(A;ID;0x1301bf;;;AU)(A;OICIIOID;SDGXGWGR;;;AU)')
+    function Get-Item { param($LiteralPath, [switch]$Force)
+        [pscustomobject]@{ Parent = [pscustomobject]@{ Parent = $null }; Name = 'IT'; Attributes = [IO.FileAttributes]::Directory }
+    }
+    function Get-Acl { param($LiteralPath) $before }
+    function Set-Acl { param($LiteralPath, $AclObject)
+        Assert-True ($LiteralPath -eq 'C:\IT') 'Only the failing parent should be changed.'
+        $AclObject
+    }
+    $commands = Test-Menu -Answers '2' -Path $scriptFile -Blocked 'C:\IT'
+    $after = & ([scriptblock]::Create($commands))
+    Assert-True ($after.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'Administrators must own the repaired parent.'
+    $rules = @($after.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-11' })
+    Assert-True ($rules.Count -eq 1 -and $rules[0].PropagationFlags -eq 'InheritOnly') 'Remove effective Modify and preserve the child inheritance rule.'
+    $review = Test-Menu -Answers '2' -Path $scriptFile -Blocked 'C:\IT'
+    Assert-True ($review -match 'Get-Acl' -and $review -notmatch 'Set-Acl') 'Custom parent permissions require review.'
+    Assert-True ([string]::IsNullOrEmpty((Test-Menu -Answers '2' -Path $scriptFile -Blocked 'C:\'))) 'Never suggest replacing drive root permissions.'
+}
+Test-ParentRepair
 Write-Output 'All WindowsUpdatesHelper path tests passed.'

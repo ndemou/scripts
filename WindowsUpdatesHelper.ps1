@@ -297,17 +297,35 @@ param(
 # START
 #       Generic Helper Functions
 # -------------------------------------------------------------------------------------------------
-function Test-WuProtectedScriptPath {
+function Test-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Checks that a local NTFS file and its ancestors are protected from untrusted changes.
+    .PARAMETER Path
+    Absolute drive path to an existing file of any type.
+    .PARAMETER AdditionalTrustedSids
+    Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.
+    .PARAMETER FailureReason
+    Receives the reason for rejection.
+    .PARAMETER AclFailurePath
+    Receives the path with an untrusted owner or unsafe permissions.
+    .PARAMETER Directory
+    Check an existing directory and its ancestors instead of a file.
+    #>
     [CmdletBinding()]
     [OutputType([bool])]
     param(
         [Parameter(Mandatory=$true)]
         [AllowEmptyString()][AllowNull()][string]$Path,
         [string[]]$AdditionalTrustedSids = @(),
-        [ref]$FailureReason
+        [ref]$FailureReason,
+        [ref]$AclFailurePath,
+        [switch]$Directory
     )
 
     $ErrorActionPreference = 'Stop'
+    if ($FailureReason) { $FailureReason.Value = $null }
+    if ($AclFailurePath) { $AclFailurePath.Value = $null }
     try {
         $trustedSids = @(
             'S-1-5-18'       # SYSTEM
@@ -328,7 +346,8 @@ function Test-WuProtectedScriptPath {
             throw "Invalid or unsupported file path: $Path"
         }
 
-        $parts = $Path.Substring(3).Split([char]'\')
+        $parts = @()
+        if ($Path.Length -gt 3) { $parts = $Path.Substring(3).Split([char]'\') }
         foreach ($part in $parts) {
             if (-not $part -or $part -match '[. ]$') {
                 throw "Noncanonical file path: $Path"
@@ -342,13 +361,13 @@ function Test-WuProtectedScriptPath {
             throw "File must reside on a local fixed NTFS volume: $root"
         }
 
-        if (-not ('WuProtectedPathNative' -as [type])) {
+        if (-not ('ProtectedFilePathNative' -as [type])) {
             Add-Type -TypeDefinition @'
 using System;
 using System.Text;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-public static class WuProtectedPathNative {
+public static class ProtectedFilePathNative {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
     private static extern uint QueryDosDeviceW(string name, StringBuilder target, int capacity);
     public static string GetTarget(string name) {
@@ -367,8 +386,8 @@ public static class WuProtectedPathNative {
         }
 
         $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
-        $driveTarget = [WuProtectedPathNative]::GetTarget($letter)
-        $volumeTarget = [WuProtectedPathNative]::GetTarget($volumeName)
+        $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+        $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
 
         if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
             throw "Redirected or substituted drive letter: $letter"
@@ -378,7 +397,7 @@ public static class WuProtectedPathNative {
 
         $current = $root
         for ($i = 0; $i -le $parts.Count; $i++) {
-            $isFile = $i -eq $parts.Count
+            $isFile = -not $Directory -and $i -eq $parts.Count
             $attributes = [IO.File]::GetAttributes($current)
 
             if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
@@ -395,6 +414,7 @@ public static class WuProtectedPathNative {
             )
 
             if ($null -eq $sd.Owner -or $sd.Owner.Value -notin $trustedSids) {
+                if ($AclFailurePath) { $AclFailurePath.Value = $current }
                 throw "Untrusted owner: '$current' (SID: $($sd.Owner.Value))"
             }
             if ($null -eq $sd.DiscretionaryAcl -or
@@ -420,13 +440,14 @@ public static class WuProtectedPathNative {
 
                 $unsafeRights = $ace.AccessMask -band (-bnot $allowedMask)
                 if ($unsafeRights) {
+                    if ($AclFailurePath) { $AclFailurePath.Value = $current }
                     $rights = [Security.AccessControl.FileSystemRights]$unsafeRights
                     throw "Unsafe permissions on '$current': SID=$sid, Rights=$rights"
                 }
             }
 
             Write-Verbose "Protected: $current"
-            if (-not $isFile) {
+            if ($i -lt $parts.Count) {
                 $current = [IO.Path]::Combine($current, $parts[$i])
             }
         }
@@ -438,8 +459,53 @@ public static class WuProtectedPathNative {
     }
 }
 
+function Show-WuParentFolderRepair {
+    param([string]$Folder)
+
+    # Limit the suggested parent change to ordinary tool folders created under a
+    # drive root. Never reset a profile, system directory, or custom subtree.
+    $quoted = [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Folder)
+    $item = Get-Item -LiteralPath $Folder -Force -ErrorAction Stop
+    $acl = Get-Acl -LiteralPath $Folder -ErrorAction Stop
+    # Match the default inherited drive permissions before offering a repair.
+    # The last ACE is inherit-only. Keep it for siblings such as IT\log and IT\data.
+    $defaultAccess = 'D:(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)(A;ID;0x1301bf;;;AU)(A;OICIIOID;SDGXGWGR;;;AU)'
+    if (-not $item.Parent -or $item.Parent.Parent -or
+        $item.Name -in 'Windows','Users','ProgramData','Program Files','Program Files (x86)' -or
+        ($item.Attributes -band ([IO.FileAttributes]::System -bor [IO.FileAttributes]::ReparsePoint)) -or
+        $acl.GetSecurityDescriptorSddlForm('Access') -ne $defaultAccess) {
+        Write-Host 'Review the owner and permissions with an administrator before changing this parent.'
+        Write-Host "Get-Acl -LiteralPath '$quoted' | Format-List Owner, AccessToString" -ForegroundColor Cyan
+        return
+    }
+
+    $original = $acl.GetSecurityDescriptorSddlForm('Owner, Access')
+    $proposed = 'O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICIIO;SDGXGWGR;;;AU)'
+    Write-Host @"
+
+Only use these commands if $Folder is a dedicated administrative tools folder.
+They make Administrators the owner, stop inheritance from the drive root, and remove
+the default Authenticated Users Modify grant on this folder only. Existing rules
+for child folders are preserved. Run in PowerShell as administrator, then retry
+WindowsUpdatesHelper to check the rest of the path.
+"@
+    Write-Host @"
+
+& {
+    `$ErrorActionPreference = 'Stop'
+    `$folder = '$quoted'
+    `$sections = [Security.AccessControl.AccessControlSections]'Owner, Access'
+    if ((Get-Item -LiteralPath `$folder -Force).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Folder is a link.' }
+    `$acl = Get-Acl -LiteralPath `$folder
+    if (`$acl.GetSecurityDescriptorSddlForm(`$sections) -ne '$original') { throw 'Permissions changed. Check the path again.' }
+    `$acl.SetSecurityDescriptorSddlForm('$proposed', `$sections)
+    Set-Acl -LiteralPath `$folder -AclObject `$acl
+}
+"@ -ForegroundColor Cyan
+}
+
 function Show-WuUnsafeScriptPath {
-    param([string]$Path, [string]$Reason, [switch]$CanPrompt)
+    param([string]$Path, [string]$Reason, [string]$AclFailurePath, [switch]$CanPrompt)
 
     Write-Host @"
 This script will NOT run if it's not saved in a secure directory.
@@ -447,15 +513,21 @@ This script will NOT run if it's not saved in a secure directory.
   Script: $Path
   Path check: $Reason
 
-You must save it in a folder with tight security rights (only SYSTEM 
-and BUILTIN\Administrators should have write access). If you don't 
-a non-admin user can modify it and gain elevated priviledges.
+You must save it in a folder with tight security rights (only SYSTEM
+and BUILTIN\Administrators should have write access). If you don't,
+a non-admin user can modify it and gain elevated privileges.
 "@ -ForegroundColor White -BackgroundColor DarkRed
 
     if (-not $CanPrompt) { return }
     Write-Host
     Write-Host '1. Move the script to Program Files'
-    Write-Host '2. Secure the current folder'
+    $folder = [IO.Path]::GetDirectoryName($Path)
+    $parentFailed = $AclFailurePath -and $AclFailurePath -ne $folder -and $AclFailurePath -ne $Path
+    if ($parentFailed) {
+        Write-Host "2. Review the parent folder that failed the check ($AclFailurePath)"
+    } else {
+        Write-Host '2. Secure the current folder and script'
+    }
     Write-Host
     do {
         try { $choice = Read-Host 'Type 1 or 2 to get help, or press Enter to exit' -ErrorAction Stop }
@@ -465,6 +537,16 @@ a non-admin user can modify it and gain elevated priviledges.
     } until ($choice -in '1', '2')
 
     Write-Host
+    if ($choice -eq '2' -and (-not $AclFailurePath -or $AclFailurePath -eq [IO.Path]::GetPathRoot($Path))) {
+        Write-Host 'Changing the script folder cannot resolve this check. Review the reported error before retrying.'
+        return
+    }
+    if ($choice -eq '2' -and $parentFailed) {
+        Write-Host "Securing $folder alone cannot fix the permissions on $AclFailurePath."
+        Write-Host 'Use option 1 for shared, system, or user profile folders.'
+        Show-WuParentFolderRepair -Folder $AclFailurePath
+        return
+    }
     Write-Host 'Run the following commands in PowerShell as administrator.'
     if ($choice -eq '1') {
         Write-Host 'This creates a new folder and stops if that folder already exists.'
@@ -515,7 +597,7 @@ For Downloads, Temp, a user profile, or a shared folder, use option 1.
     Set-Acl -LiteralPath $file -AclObject $acl
 '@
         if ($choice -eq '1') { '    Remove-Item -LiteralPath $source' }
-        '    Write-Host "Run WindowsUpdatesHelper from $file"'
+        '    Write-Host "Run the script again to check the full path: $file"'
         '}'
     )
     Write-Host ($commands -join [Environment]::NewLine) -ForegroundColor Cyan
@@ -536,10 +618,11 @@ function Test-IsSystemAccount {
 }
 
 $pathFailure = $null
-if (-not (Test-WuProtectedScriptPath -Path $PSCommandPath -FailureReason ([ref]$pathFailure))) {
+$aclFailurePath = $null
+if (-not (Test-ProtectedFilePath -Path $PSCommandPath -FailureReason ([ref]$pathFailure) -AclFailurePath ([ref]$aclFailurePath))) {
     $canPrompt = [Environment]::UserInteractive -and $PSCmdlet.ParameterSetName -ne 'StatusScan' -and
         -not (Test-IsSystemAccount) -and ($Host.Name -ne 'ConsoleHost' -or -not [Console]::IsInputRedirected)
-    Show-WuUnsafeScriptPath -Path $PSCommandPath -Reason $pathFailure -CanPrompt:$canPrompt
+    Show-WuUnsafeScriptPath -Path $PSCommandPath -Reason $pathFailure -AclFailurePath $aclFailurePath -CanPrompt:$canPrompt
     if ($PSCmdlet.ParameterSetName -eq 'StatusScan') { [Console]::Error.WriteLine($pathFailure) }
     exit 1
 }

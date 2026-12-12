@@ -12,9 +12,9 @@ $scriptPath = Join-Path $PSScriptRoot '..\WindowsUpdatesHelper.ps1'
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw $parseErrors[0] }
-$pathCheck = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-WuProtectedScriptPath' }, $false)
+$pathCheck = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-ProtectedFilePath' }, $false)
 # The fake status script and its worker deliberately run from memory or a temporary folder.
-$testSource = $ast.Extent.Text.Replace($pathCheck.Extent.Text, 'function Test-WuProtectedScriptPath { $true }')
+$testSource = $ast.Extent.Text.Replace($pathCheck.Extent.Text, 'function Test-ProtectedFilePath { $true }')
 $scanProcess = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-WuStatusScanProcess' }, $true)
 . ([scriptblock]::Create(($scanProcess.Extent.Text -replace '^function Invoke-WuStatusScanProcess', 'function Invoke-TestWuStatusScanProcess')))
 # Use fake WUA in-process for most tests and a short deadline for worker integration tests.

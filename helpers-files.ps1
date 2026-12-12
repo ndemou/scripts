@@ -2,6 +2,200 @@
 A collection of helper functions for handling files
 #>
 
+function Test-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Checks that a local NTFS file and its ancestors are protected from untrusted changes.
+    .PARAMETER Path
+    Absolute drive path to an existing file of any type.
+    .PARAMETER AdditionalTrustedSids
+    Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.
+    .PARAMETER FailureReason
+    Receives the reason for rejection.
+    .PARAMETER AclFailurePath
+    Receives the path with an untrusted owner or unsafe permissions.
+    .PARAMETER Directory
+    Check an existing directory and its ancestors instead of a file.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory=$true)]
+        [AllowEmptyString()][AllowNull()][string]$Path,
+        [string[]]$AdditionalTrustedSids = @(),
+        [ref]$FailureReason,
+        [ref]$AclFailurePath,
+        [switch]$Directory
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($FailureReason) { $FailureReason.Value = $null }
+    if ($AclFailurePath) { $AclFailurePath.Value = $null }
+    try {
+        $trustedSids = @(
+            'S-1-5-18'       # SYSTEM
+            'S-1-5-32-544'   # Administrators
+            'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
+        )
+        foreach ($sid in $AdditionalTrustedSids) {
+            $trustedSids += [Security.Principal.SecurityIdentifier]::new($sid).Value
+        }
+
+        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+            throw 'Use 64-bit PowerShell to avoid filesystem redirection.'
+        }
+
+        if ($Path -notmatch '^[A-Za-z]:\\' -or
+            $Path.Substring(3) -match '[:/"<>|?*%\x00-\x1f]' -or
+            [IO.Path]::GetFullPath($Path) -ne $Path) {
+            throw "Invalid or unsupported file path: $Path"
+        }
+
+        $parts = @()
+        if ($Path.Length -gt 3) { $parts = $Path.Substring(3).Split([char]'\') }
+        foreach ($part in $parts) {
+            if (-not $part -or $part -match '[. ]$') {
+                throw "Noncanonical file path: $Path"
+            }
+        }
+
+        $root = [IO.Path]::GetPathRoot($Path)
+        $letter = $root.Substring(0,2)
+        $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
+        if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
+            throw "File must reside on a local fixed NTFS volume: $root"
+        }
+
+        if (-not ('ProtectedFilePathNative' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class ProtectedFilePathNative {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
+    private static extern uint QueryDosDeviceW(string name, StringBuilder target, int capacity);
+    public static string GetTarget(string name) {
+        var buffer = new StringBuilder(32768);
+        if (QueryDosDeviceW(name, buffer, buffer.Capacity) == 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return buffer.ToString().Split('\0')[0];
+    }
+}
+'@
+        }
+
+        $volumeId = $volumes[0].DeviceID
+        if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+            throw "Cannot establish volume identity: $root"
+        }
+
+        $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
+        $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+        $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
+
+        if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
+            throw "Redirected or substituted drive letter: $letter"
+        }
+
+        [int]$readOnlyMask = [int]::MinValue -bor 0x201200A9
+
+        $current = $root
+        for ($i = 0; $i -le $parts.Count; $i++) {
+            $isFile = -not $Directory -and $i -eq $parts.Count
+            $attributes = [IO.File]::GetAttributes($current)
+
+            if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+                throw "Unsafe reparse point: $current"
+            }
+            if ($isFile -eq $attributes.HasFlag([IO.FileAttributes]::Directory)) {
+                throw "Unexpected filesystem object type: $current"
+            }
+
+            # Use the filesystem provider on both Windows PowerShell and PowerShell 7.
+            $acl = Get-Acl -LiteralPath ("Microsoft.PowerShell.Core\FileSystem::" + $current)
+            $sd = [Security.AccessControl.RawSecurityDescriptor]::new(
+                $acl.GetSecurityDescriptorBinaryForm(), 0
+            )
+
+            if ($null -eq $sd.Owner -or $sd.Owner.Value -notin $trustedSids) {
+                if ($AclFailurePath) { $AclFailurePath.Value = $current }
+                throw "Untrusted owner: '$current' (SID: $($sd.Owner.Value))"
+            }
+            if ($null -eq $sd.DiscretionaryAcl -or
+                -not $sd.ControlFlags.HasFlag([Security.AccessControl.ControlFlags]::DiscretionaryAclPresent)) {
+                throw "Missing or NULL DACL: $current"
+            }
+
+            $allowedMask = $readOnlyMask
+            if ($current -eq $root) { $allowedMask = $allowedMask -bor 0x4 }
+
+            foreach ($ace in $sd.DiscretionaryAcl) {
+                if ($ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly)) { continue }
+                if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback) {
+                    throw "Unsupported ACL entry in '$current': $($ace.AceType)"
+                }
+                if ($ace.AceQualifier -eq 'AccessDenied') { continue }
+                if ($ace.AceQualifier -ne 'AccessAllowed') {
+                    throw "Unexpected ACL entry in '$current': $($ace.AceType)"
+                }
+
+                $sid = $ace.SecurityIdentifier.Value
+                if ($sid -in $trustedSids) { continue }
+
+                $unsafeRights = $ace.AccessMask -band (-bnot $allowedMask)
+                if ($unsafeRights) {
+                    if ($AclFailurePath) { $AclFailurePath.Value = $current }
+                    $rights = [Security.AccessControl.FileSystemRights]$unsafeRights
+                    throw "Unsafe permissions on '$current': SID=$sid, Rights=$rights"
+                }
+            }
+
+            Write-Verbose "Protected: $current"
+            if ($i -lt $parts.Count) {
+                $current = [IO.Path]::Combine($current, $parts[$i])
+            }
+        }
+        return $true
+    } catch {
+        if ($FailureReason) { $FailureReason.Value = $_.Exception.Message }
+        Write-Verbose "Protection check failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function New-ProtectedDirectory {
+    <#
+    .SYNOPSIS
+    Creates missing directories with administrator and SYSTEM access only.
+    Checks existing directories without changing their permissions.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $ErrorActionPreference = 'Stop'
+    if ($Path -notmatch '^[A-Za-z]:\\') { throw "Expected an absolute local path: $Path" }
+    $directory = [IO.DirectoryInfo]::new($Path)
+    if (-not $directory.Exists) {
+        if (-not $directory.Parent) { throw "Cannot create drive root '$Path'." }
+        New-ProtectedDirectory -Path $directory.Parent.FullName
+
+        # Set the protected DACL at creation, before writing anything inside.
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            [IO.FileSystemAclExtensions]::Create($directory, $acl)
+        } else {
+            $directory.Create($acl)
+        }
+    }
+
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -FailureReason ([ref]$reason))) {
+        throw "Cannot use directory '$Path'. $reason"
+    }
+}
+
 function Get-HardLinks {
 <# 
 .SYNOPSIS

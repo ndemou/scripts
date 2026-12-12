@@ -94,6 +94,18 @@
           <summary>Read more</summary>
           <div class="function-panel">
           <div class="function-entry">
+            <p class="function-name"><strong>Test-ProtectedFilePath</strong></p>
+            <p class="function-synopsis">Checks that a local NTFS file and its ancestors are protected from untrusted changes.</p>
+            <details class="script-details function-details">
+              <summary>Read more</summary>
+              <p class="script-details-text">.PARAMETER Path<br>Absolute drive path to an existing file of any type.<br>.PARAMETER AdditionalTrustedSids<br>Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.<br>.PARAMETER FailureReason<br>Receives the reason for rejection.<br>.PARAMETER AclFailurePath<br>Receives the path with an untrusted owner or unsafe permissions.<br>.PARAMETER Directory<br>Check an existing directory and its ancestors instead of a file.</p>
+            </details>
+          </div>
+          <div class="function-entry">
+            <p class="function-name"><strong>New-ProtectedDirectory</strong></p>
+            <p class="function-synopsis">Creates missing directories with administrator and SYSTEM access only. Checks existing directories without changing their permissions.</p>
+          </div>
+          <div class="function-entry">
             <p class="function-name"><strong>Get-HardLinks</strong></p>
             <p class="function-synopsis">Lists files in the current directory that have &gt;1 hardlink, and shows all link paths</p>
             <details class="script-details function-details">
@@ -352,6 +364,18 @@
             <p class="function-synopsis">Builds the remote powershell.exe command line for Invoke-DetachedPSScript.</p>
           </div>
           <div class="function-entry">
+            <p class="function-name"><strong>Test-ProtectedFilePath</strong></p>
+            <p class="function-synopsis">Checks that a local NTFS file and its ancestors are protected from untrusted changes.</p>
+            <details class="script-details function-details">
+              <summary>Read more</summary>
+              <p class="script-details-text">.PARAMETER Path<br>Absolute drive path to an existing file of any type.<br>.PARAMETER AdditionalTrustedSids<br>Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.<br>.PARAMETER FailureReason<br>Receives the reason for rejection.<br>.PARAMETER AclFailurePath<br>Receives the path with an untrusted owner or unsafe permissions.<br>.PARAMETER Directory<br>Check an existing directory and its ancestors instead of a file.</p>
+            </details>
+          </div>
+          <div class="function-entry">
+            <p class="function-name"><strong>New-ProtectedDirectory</strong></p>
+            <p class="function-synopsis">Creates missing directories with administrator and SYSTEM access only. Checks existing directories without changing their permissions.</p>
+          </div>
+          <div class="function-entry">
             <p class="function-name"><strong>New-ScheduledTaskForPSScript</strong></p>
             <p class="function-synopsis">Registers a Windows Scheduled Task that runs a PowerShell script as SYSTEM.</p>
             <details class="script-details function-details">
@@ -359,9 +383,9 @@
               <p class="script-details-text">Creates or updates a scheduled task that runs the script specified by<br>-ScriptPath using Windows PowerShell (powershell.exe).</p>
               <p class="script-details-text">The task is registered under -TaskPath and -TaskName (a default name is<br>chosen when -TaskName is not provided). If a task with the same name<br>already exists at that path, it is replaced.</p>
               <p class="script-details-text">The task runs as the built-in SYSTEM account with highest run level. Task<br>settings limit concurrent executions by ignoring new starts while an<br>instance is already running, and apply -ExecutionTimeLimit to each run.</p>
-              <p class="script-details-text">Depending on the script path and provided arguments, the function MAY<br>create a .cmd wrapper file in the script&#x27;s folder and configure the task<br>to execute that wrapper instead of invoking powershell.exe directly.</p>
+              <p class="script-details-text">The script and its parent directories must be protected from untrusted changes.<br>Complex arguments are passed directly to PowerShell using -EncodedCommand.</p>
               <p class="script-details-text">If -ScheduleType is Manual, the task is created without a trigger and<br>will only run when started manually (or by other tooling).</p>
-              <p class="script-details-text">Supports -WhatIf and -Confirm. If confirmation is declined (or -WhatIf is<br>used), no task is registered and no wrapper file is created.</p>
+              <p class="script-details-text">Supports -WhatIf and -Confirm. If confirmation is declined (or -WhatIf is<br>used), no task is registered.</p>
               <p class="script-details-text"><span class="detail-directive">.OUTPUTS</span><br>Microsoft.Management.Infrastructure.CimInstance<br>A scheduled task object returned by Register-ScheduledTask when the task<br>is registered. If ShouldProcess declines the action, no output is<br>produced.</p>
               <p class="script-details-text">.PARAMETER ScriptPath<br>Path to an existing PowerShell script file. The path MUST exist or the<br>function throws before making changes.</p>
               <p class="script-details-text">.PARAMETER ScheduleType<br>Selects how (or whether) the task is triggered.</p>
@@ -389,7 +413,7 @@
             <details class="script-details function-details">
               <summary>Read more</summary>
               <p class="script-details-text">The script runs elevated as a scheduled task under the local SYSTEM account,<br>and does not depend on the current terminal staying open or the user staying<br>logged-in. Note: SYSTEM has very limited network access. In many environments,<br>it cannot access normal user-mapped drives, user profile locations, remote<br>file shares, SharePoint/OneDrive sync paths owned by a user, or network<br>resources that require the user&#x27;s credentials.</p>
-              <p class="script-details-text">.PARAMETER ScriptPath<br>The local path of the .ps1 script to run.</p>
+              <p class="script-details-text">.PARAMETER ScriptPath<br>The local .ps1 file and its parent directories must be protected from untrusted changes.</p>
               <p class="script-details-text">.PARAMETER ArgumentList<br>Optional arguments to pass to the script.</p>
               <p class="script-details-text">.PARAMETER LogPath<br>Optional path for redirected script output. If omitted, a log file is created<br>under the TEMP directory of the caller.</p>
               <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>Invoke-DetachedScriptLocally -ScriptPath &#x27;C:\Scripts\Foo.ps1&#x27;</p>
@@ -407,9 +431,9 @@
               <p class="script-details-text">If Computer refers to the local machine, the script is executed through<br>Invoke-DetachedScriptLocally. This means that:<br>the script runs elevated as a scheduled task under the local SYSTEM account,<br>and does not depend on the current terminal staying open or the user staying<br>logged-in. Note: SYSTEM has very limited network access. In many environments,<br>it cannot access normal user-mapped drives, user profile locations, remote<br>file shares, SharePoint/OneDrive sync paths owned by a user, or network<br>resources that require the user&#x27;s credentials.</p>
               <p class="script-details-text">If Computer refers to a remote machine, the script is copied if needed and then<br>started remotely through CIM/WMI using Win32_Process.Create. Again the script<br>does not depend on the current terminal staying open or the user staying<br>logged-in or even the controller-computer being powered-on. This method also<br>avoids leaving a disconnected PowerShell remoting session after execution<br>completes.</p>
               <p class="script-details-text">.PARAMETER Script<br>Path to a .ps1 script.</p>
-              <p class="script-details-text">.PARAMETER ScriptBlock<br>For local execution, it is written to:<br>C:\ProgramData\TempForDetachedScripts\Scripts</p>
+              <p class="script-details-text">.PARAMETER ScriptBlock<br>For local execution, it is written to:<br>%ProgramFiles%\TempForDetachedScripts\Scripts</p>
               <p class="script-details-text">For remote execution, it is written locally first, copied to the remote TEMP<br>directory (old generated remote temp scripts are cleaned up).</p>
-              <p class="script-details-text">.PARAMETER LogFile<br>Optional log file path. For local execution, if omitted, a log file is created<br>under:<br>C:\ProgramData\TempForDetachedScripts\Logs</p>
+              <p class="script-details-text">.PARAMETER LogFile<br>Optional log file path. For local execution, if omitted, a log file is created<br>under:<br>%ProgramFiles%\TempForDetachedScripts\Logs</p>
               <p class="script-details-text">For remote execution, if supplied, Start-Transcript is used on the remote host.</p>
               <p class="script-details-text"><span class="detail-directive">.OUTPUTS</span><br>For local execution, returns task information from Invoke-DetachedScriptLocally<br>plus ComputerName, Status, and ExecutionMode.</p>
               <p class="script-details-text">For remote execution, returns a PSCustomObject with:<br>ComputerName, ProcessId, ReturnValue, Status, and ExecutionPath.</p>
@@ -787,7 +811,7 @@
           <p class="script-details-text">.PARAMETER PersistReleaseMarker<br>Internal use only. Carries the resolved release marker across self-rerun.</p>
           <p class="script-details-text">.PARAMETER Config<br>Optional installer customization. Pass either a hashtable or the path to a PowerShell data file.<br>The top-level Options branch changes installer behavior. The top-level ConfigFiles branch<br>creates PowerShell data files under the installation config directory.</p>
           <p class="script-details-text">.PARAMETER GenerateConfigPsd1<br>Creates a template PowerShell data file named GetComputerHealth.install.psd1 in the current<br>working directory, then exits. Customize that file and pass its path to -Config.</p>
-          <p class="script-details-text">.PARAMETER ScheduleDailyInvokationAt<br>Creates or updates a daily scheduled task for Invoke-GetComputerHealth.ps1<br>at the specified 24-hour time in HH:mm format, then exits.</p>
+          <p class="script-details-text">.PARAMETER ScheduleDailyInvokationAt<br>Creates or updates a daily scheduled task for Invoke-GetComputerHealth.ps1<br>at the specified 24-hour time in HH:mm format, then exits. The script and<br>its parent directories must be protected from untrusted changes.</p>
           <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>.\Update-GetHealthCode.ps1</p>
           <p class="script-details-text">Checks the locally cached latest-release metadata, refreshes it from<br>GitHub when needed, and installs the latest published release when it is<br>newer than the currently installed release marker.</p>
           <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>.\Update-GetHealthCode.ps1 -UpdateFromZip C:\Downloads\GetComputerHealth-v4.4.3.zip</p>

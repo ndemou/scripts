@@ -107,6 +107,200 @@ function New-DetachedPSScriptRemoteCommandLine {
   Join-Win32CommandLine -ArgumentList ($baseArguments + @('-EncodedCommand', $encodedCommand))
 }
 
+function Test-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Checks that a local NTFS file and its ancestors are protected from untrusted changes.
+    .PARAMETER Path
+    Absolute drive path to an existing file of any type.
+    .PARAMETER AdditionalTrustedSids
+    Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.
+    .PARAMETER FailureReason
+    Receives the reason for rejection.
+    .PARAMETER AclFailurePath
+    Receives the path with an untrusted owner or unsafe permissions.
+    .PARAMETER Directory
+    Check an existing directory and its ancestors instead of a file.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory=$true)]
+        [AllowEmptyString()][AllowNull()][string]$Path,
+        [string[]]$AdditionalTrustedSids = @(),
+        [ref]$FailureReason,
+        [ref]$AclFailurePath,
+        [switch]$Directory
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($FailureReason) { $FailureReason.Value = $null }
+    if ($AclFailurePath) { $AclFailurePath.Value = $null }
+    try {
+        $trustedSids = @(
+            'S-1-5-18'       # SYSTEM
+            'S-1-5-32-544'   # Administrators
+            'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
+        )
+        foreach ($sid in $AdditionalTrustedSids) {
+            $trustedSids += [Security.Principal.SecurityIdentifier]::new($sid).Value
+        }
+
+        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+            throw 'Use 64-bit PowerShell to avoid filesystem redirection.'
+        }
+
+        if ($Path -notmatch '^[A-Za-z]:\\' -or
+            $Path.Substring(3) -match '[:/"<>|?*%\x00-\x1f]' -or
+            [IO.Path]::GetFullPath($Path) -ne $Path) {
+            throw "Invalid or unsupported file path: $Path"
+        }
+
+        $parts = @()
+        if ($Path.Length -gt 3) { $parts = $Path.Substring(3).Split([char]'\') }
+        foreach ($part in $parts) {
+            if (-not $part -or $part -match '[. ]$') {
+                throw "Noncanonical file path: $Path"
+            }
+        }
+
+        $root = [IO.Path]::GetPathRoot($Path)
+        $letter = $root.Substring(0,2)
+        $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
+        if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
+            throw "File must reside on a local fixed NTFS volume: $root"
+        }
+
+        if (-not ('ProtectedFilePathNative' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class ProtectedFilePathNative {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
+    private static extern uint QueryDosDeviceW(string name, StringBuilder target, int capacity);
+    public static string GetTarget(string name) {
+        var buffer = new StringBuilder(32768);
+        if (QueryDosDeviceW(name, buffer, buffer.Capacity) == 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return buffer.ToString().Split('\0')[0];
+    }
+}
+'@
+        }
+
+        $volumeId = $volumes[0].DeviceID
+        if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+            throw "Cannot establish volume identity: $root"
+        }
+
+        $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
+        $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+        $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
+
+        if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
+            throw "Redirected or substituted drive letter: $letter"
+        }
+
+        [int]$readOnlyMask = [int]::MinValue -bor 0x201200A9
+
+        $current = $root
+        for ($i = 0; $i -le $parts.Count; $i++) {
+            $isFile = -not $Directory -and $i -eq $parts.Count
+            $attributes = [IO.File]::GetAttributes($current)
+
+            if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+                throw "Unsafe reparse point: $current"
+            }
+            if ($isFile -eq $attributes.HasFlag([IO.FileAttributes]::Directory)) {
+                throw "Unexpected filesystem object type: $current"
+            }
+
+            # Use the filesystem provider on both Windows PowerShell and PowerShell 7.
+            $acl = Get-Acl -LiteralPath ("Microsoft.PowerShell.Core\FileSystem::" + $current)
+            $sd = [Security.AccessControl.RawSecurityDescriptor]::new(
+                $acl.GetSecurityDescriptorBinaryForm(), 0
+            )
+
+            if ($null -eq $sd.Owner -or $sd.Owner.Value -notin $trustedSids) {
+                if ($AclFailurePath) { $AclFailurePath.Value = $current }
+                throw "Untrusted owner: '$current' (SID: $($sd.Owner.Value))"
+            }
+            if ($null -eq $sd.DiscretionaryAcl -or
+                -not $sd.ControlFlags.HasFlag([Security.AccessControl.ControlFlags]::DiscretionaryAclPresent)) {
+                throw "Missing or NULL DACL: $current"
+            }
+
+            $allowedMask = $readOnlyMask
+            if ($current -eq $root) { $allowedMask = $allowedMask -bor 0x4 }
+
+            foreach ($ace in $sd.DiscretionaryAcl) {
+                if ($ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly)) { continue }
+                if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback) {
+                    throw "Unsupported ACL entry in '$current': $($ace.AceType)"
+                }
+                if ($ace.AceQualifier -eq 'AccessDenied') { continue }
+                if ($ace.AceQualifier -ne 'AccessAllowed') {
+                    throw "Unexpected ACL entry in '$current': $($ace.AceType)"
+                }
+
+                $sid = $ace.SecurityIdentifier.Value
+                if ($sid -in $trustedSids) { continue }
+
+                $unsafeRights = $ace.AccessMask -band (-bnot $allowedMask)
+                if ($unsafeRights) {
+                    if ($AclFailurePath) { $AclFailurePath.Value = $current }
+                    $rights = [Security.AccessControl.FileSystemRights]$unsafeRights
+                    throw "Unsafe permissions on '$current': SID=$sid, Rights=$rights"
+                }
+            }
+
+            Write-Verbose "Protected: $current"
+            if ($i -lt $parts.Count) {
+                $current = [IO.Path]::Combine($current, $parts[$i])
+            }
+        }
+        return $true
+    } catch {
+        if ($FailureReason) { $FailureReason.Value = $_.Exception.Message }
+        Write-Verbose "Protection check failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function New-ProtectedDirectory {
+    <#
+    .SYNOPSIS
+    Creates missing directories with administrator and SYSTEM access only.
+    Checks existing directories without changing their permissions.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $ErrorActionPreference = 'Stop'
+    if ($Path -notmatch '^[A-Za-z]:\\') { throw "Expected an absolute local path: $Path" }
+    $directory = [IO.DirectoryInfo]::new($Path)
+    if (-not $directory.Exists) {
+        if (-not $directory.Parent) { throw "Cannot create drive root '$Path'." }
+        New-ProtectedDirectory -Path $directory.Parent.FullName
+
+        # Set the protected DACL at creation, before writing anything inside.
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            [IO.FileSystemAclExtensions]::Create($directory, $acl)
+        } else {
+            $directory.Create($acl)
+        }
+    }
+
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -FailureReason ([ref]$reason))) {
+        throw "Cannot use directory '$Path'. $reason"
+    }
+}
+
 function New-ScheduledTaskForPSScript {
   <#
 .SYNOPSIS
@@ -124,15 +318,14 @@ The task runs as the built-in SYSTEM account with highest run level. Task
 settings limit concurrent executions by ignoring new starts while an
 instance is already running, and apply -ExecutionTimeLimit to each run.
 
-Depending on the script path and provided arguments, the function MAY
-create a .cmd wrapper file in the script's folder and configure the task
-to execute that wrapper instead of invoking powershell.exe directly.
+The script and its parent directories must be protected from untrusted changes.
+Complex arguments are passed directly to PowerShell using -EncodedCommand.
 
 If -ScheduleType is Manual, the task is created without a trigger and
 will only run when started manually (or by other tooling).
 
 Supports -WhatIf and -Confirm. If confirmation is declined (or -WhatIf is
-used), no task is registered and no wrapper file is created.
+used), no task is registered.
 
 .OUTPUTS
 Microsoft.Management.Infrastructure.CimInstance
@@ -246,18 +439,12 @@ boundaries).
     throw "Use either -ScriptArguments (recommended) or -RawArgumentsAvoidMe (for advanced users), not both."
   }
 
-  $ScriptFullName = $ScriptPath
-  if (Test-Path -LiteralPath $ScriptFullName) {
-    try { $ScriptFullName = (Resolve-Path -LiteralPath $ScriptFullName).ProviderPath }
-    catch { throw "Failed to resolve script path: $ScriptPath. Error: $_" }
+  $ScriptFullName = (Resolve-Path -LiteralPath $ScriptPath -ErrorAction Stop).ProviderPath
+  $reason = $null
+  if (-not (Test-ProtectedFilePath -Path $ScriptFullName -FailureReason ([ref]$reason))) {
+    throw "Refusing to schedule '$ScriptFullName' as SYSTEM. $reason"
   }
-  else {
-    throw "Script not found: $ScriptPath"
-  }
-
-  $scriptFolder = Split-Path -Parent $ScriptFullName
-  $scriptFile = Split-Path -Leaf  $ScriptFullName
-  $baseName = [System.IO.Path]::GetFileNameWithoutExtension($scriptFile)
+  $scriptFile = [IO.Path]::GetFileName($ScriptFullName)
 
   if (-not $TaskName) { $TaskName = "Execute $scriptFile" }
   $TaskDescription = "Run script $ScriptFullName"
@@ -265,27 +452,24 @@ boundaries).
   $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
   if (-not (Test-Path -LiteralPath $psExe)) { throw "powershell.exe not found at expected path: $psExe" }
 
-  $needsBatchWrapper = $false
+  $useEncodedCommand = $false
   $scriptUnsafePattern = '[\"`^&|<>()]'
   $argUnsafePattern = '[\s\"`^&|<>()]'
   $rawUnsafePattern = '[\"`^]'
 
-  if ($ScriptFullName -match $scriptUnsafePattern) { $needsBatchWrapper = $true }
+  if ($ScriptFullName -match $scriptUnsafePattern) { $useEncodedCommand = $true }
 
-  if (-not $needsBatchWrapper -and $ScriptArguments) {
+  if (-not $useEncodedCommand -and $ScriptArguments) {
     foreach ($a in $ScriptArguments) {
-      if ($null -ne $a -and $a -match $argUnsafePattern) { $needsBatchWrapper = $true; break }
+      if ($null -ne $a -and $a -match $argUnsafePattern) { $useEncodedCommand = $true; break }
     }
   }
 
-  if (-not $needsBatchWrapper -and $RawArgumentsAvoidMe) {
-    if ($RawArgumentsAvoidMe -match $rawUnsafePattern) { $needsBatchWrapper = $true }
+  if (-not $useEncodedCommand -and $RawArgumentsAvoidMe) {
+    if ($RawArgumentsAvoidMe -match $rawUnsafePattern) { $useEncodedCommand = $true }
   }
 
-  $Action = $null
-  $batchPath = $null
-
-  if ($needsBatchWrapper) {
+  if ($useEncodedCommand) {
     $escapedScript = $ScriptFullName.Replace("'", "''")
     if ($ScriptArguments) {
       $escapedArgs = @()
@@ -308,34 +492,7 @@ boundaries).
     $bytes = [System.Text.Encoding]::Unicode.GetBytes($code)
     $enc = [Convert]::ToBase64String($bytes)
 
-    $batchBase = "{0}-{1}-task" -f $baseName, $ScheduleType
-    $batchName = "$batchBase.cmd"
-    $batchPath = Join-Path $scriptFolder $batchName
-    $counter = 1
-    while (Test-Path -LiteralPath $batchPath) {
-      $batchName = "{0}-{1}-task-{2}.cmd" -f $baseName, $ScheduleType, $counter
-      $batchPath = Join-Path $scriptFolder $batchName
-      $counter++
-    }
-
-    $singleLineCode = $code -replace '(\r?\n)+', '; '
-    $decodeHint = "[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$enc'))"
-
-    $batchContent =
-    "@echo off`r`n" +
-    "REM Auto-generated by New-ScheduledTaskForPSScript`r`n" +
-    "REM Decoded PowerShell command:`r`n" +
-    "REM   $singleLineCode`r`n" +
-    "REM To decode the Base64 payload in PowerShell, run:`r`n" +
-    "REM   $decodeHint`r`n" +
-    '"' + $psExe + '"' +
-    " -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand " +
-    $enc + "`r`n"
-
-    try { [System.IO.File]::WriteAllText($batchPath, $batchContent, [System.Text.Encoding]::ASCII) }
-    catch { throw "Failed to create batch wrapper '$batchPath'. Error: $_" }
-
-    $Action = New-ScheduledTaskAction -Execute $batchPath -ErrorAction Stop
+    $Action = New-ScheduledTaskAction -Execute $psExe -Argument "-NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc" -ErrorAction Stop
   }
   else {
     $argParts = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptFullName)
@@ -404,16 +561,6 @@ boundaries).
 
   Write-Host "Success! Created Task: '$targetDisplay'" -ForegroundColor Green
 
-  if ($needsBatchWrapper) {
-    Write-Host ""
-    Write-Host "Note: A batch wrapper was created due to complex/unsafe characters in the script path or arguments." -ForegroundColor Yellow
-    Write-Host "      Batch file: $batchPath"
-    Write-Host "      The scheduled task runs this .cmd, which in turn calls:" -ForegroundColor Yellow
-    Write-Host "          $psExe -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand <base64 script>"
-    Write-Host "      The .cmd file also includes a comment with the decoded PowerShell command" -ForegroundColor Yellow
-    Write-Host "      and a PowerShell one-liner you can use to decode the Base64 payload." -ForegroundColor Yellow
-  }
-
   if ($StartItNow) {
     try {
       Start-ScheduledTask -TaskPath $taskPathWithSlash -TaskName $TaskName
@@ -445,7 +592,7 @@ file shares, SharePoint/OneDrive sync paths owned by a user, or network
 resources that require the user's credentials.
 
 .PARAMETER ScriptPath
-The local path of the .ps1 script to run.
+The local .ps1 file and its parent directories must be protected from untrusted changes.
 
 .PARAMETER ArgumentList
 Optional arguments to pass to the script.
@@ -482,8 +629,12 @@ tasks.
 
     $rootFolder = '\TempForDetachedScripts\'
 
-    $resolvedScript = Resolve-Path -LiteralPath $ScriptPath -ErrorAction Stop
-    $scriptBaseName = [IO.Path]::GetFileNameWithoutExtension($resolvedScript.Path)
+    $resolvedScript = (Resolve-Path -LiteralPath $ScriptPath -ErrorAction Stop).ProviderPath
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $resolvedScript -FailureReason ([ref]$reason))) {
+        throw "Refusing to schedule '$resolvedScript' as SYSTEM. $reason"
+    }
+    $scriptBaseName = [IO.Path]::GetFileNameWithoutExtension($resolvedScript)
     $randomHex = [guid]::NewGuid().ToString('N').Substring(0, 8)
     $TaskName = "$scriptBaseName-$randomHex"
 
@@ -497,7 +648,7 @@ tasks.
         $exe = 'pwsh.exe'
     }
 
-    $quotedScript = '"' + $resolvedScript.Path.Replace('"', '\"') + '"'
+    $quotedScript = '"' + $resolvedScript.Replace('"', '\"') + '"'
     $quotedLog = '"' + $LogPath.Replace('"', '\"') + '"'
 
     $args = @(
@@ -532,7 +683,7 @@ tasks.
         -Action $action `
         -Principal $principal `
         -Settings $settings `
-        -Force | Out-Null
+        -Force -ErrorAction Stop | Out-Null
 
     Start-ScheduledTask -TaskPath $rootFolder -TaskName $TaskName
 
@@ -558,7 +709,7 @@ tasks.
         TaskPath   = $rootFolder
         TaskName   = $TaskName
         FullName   = "$rootFolder$TaskName"
-        ScriptPath = $resolvedScript.Path
+        ScriptPath = $resolvedScript
         LogPath    = $LogPath
         PowerShell = $exe
         RunAs      = 'SYSTEM'
@@ -593,7 +744,7 @@ Path to a .ps1 script.
 
 .PARAMETER ScriptBlock
 For local execution, it is written to:
-C:\ProgramData\TempForDetachedScripts\Scripts
+%ProgramFiles%\TempForDetachedScripts\Scripts
 
 For remote execution, it is written locally first, copied to the remote TEMP
 directory (old generated remote temp scripts are cleaned up).
@@ -601,7 +752,7 @@ directory (old generated remote temp scripts are cleaned up).
 .PARAMETER LogFile
 Optional log file path. For local execution, if omitted, a log file is created
 under:
-C:\ProgramData\TempForDetachedScripts\Logs
+%ProgramFiles%\TempForDetachedScripts\Logs
 
 For remote execution, if supplied, Start-Transcript is used on the remote host.
 
@@ -667,37 +818,30 @@ ComputerName, ProcessId, ReturnValue, Status, and ExecutionPath.
     if (Test-IsLocalComputerName -Name $Computer) {
         Write-Verbose "Computer '$Computer' is local. Using Invoke-DetachedScriptLocally."
 
-        $baseDir = Join-Path $env:ProgramData 'TempForDetachedScripts'
-        $scriptTempDir = Join-Path $baseDir 'Scripts'
-        $logDir = Join-Path $baseDir 'Logs'
-
-        if (-not (Test-Path -LiteralPath $scriptTempDir -PathType Container)) {
-            New-Item -ItemType Directory -Path $scriptTempDir -Force | Out-Null
-        }
-
-        if (-not (Test-Path -LiteralPath $logDir -PathType Container)) {
-            New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-        }
-
-        $cutoffTime = (Get-Date).AddHours(-24)
-
-        Get-ChildItem -Path $scriptTempDir -Filter "$tempFilePrefix*.ps1" -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTime -lt $cutoffTime } |
-            Remove-Item -Force -ErrorAction SilentlyContinue
+        $baseDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TempForDetachedScripts'
 
         if ($PSCmdlet.ParameterSetName -eq 'ScriptBlock') {
+            $scriptTempDir = Join-Path $baseDir 'Scripts'
+            New-ProtectedDirectory -Path $scriptTempDir
+            $cutoffTime = (Get-Date).AddHours(-24)
+            Get-ChildItem -LiteralPath $scriptTempDir -Filter "$tempFilePrefix*.ps1" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -lt $cutoffTime } |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+
             $uniqueId = [guid]::NewGuid().ToString('N')
             $tempFileName = "$tempFilePrefix$uniqueId.ps1"
             $localScriptPath = Join-Path $scriptTempDir $tempFileName
 
             Write-Verbose "Writing ScriptBlock to local SYSTEM-readable temp file: $localScriptPath"
-            $ScriptBlock.ToString() | Out-File -FilePath $localScriptPath -Encoding UTF8 -Force
+            $ScriptBlock.ToString() | Out-File -LiteralPath $localScriptPath -Encoding UTF8 -NoClobber -ErrorAction Stop
         }
         else {
             $localScriptPath = (Resolve-Path -LiteralPath $Script -ErrorAction Stop).ProviderPath
         }
 
         if ([string]::IsNullOrWhiteSpace($LogFile)) {
+            $logDir = Join-Path $baseDir 'Logs'
+            New-ProtectedDirectory -Path $logDir
             $scriptBaseName = [IO.Path]::GetFileNameWithoutExtension($localScriptPath)
             $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
             $randomHex = [guid]::NewGuid().ToString('N').Substring(0, 8)
