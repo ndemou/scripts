@@ -30,6 +30,7 @@ function Assert-True {
     if (-not $Condition) { throw $Message }
 }
 function Write-Host { param($Object, $ForegroundColor) $modeTestState.Messages += [string]$Object }
+function Test-WuProtectedScriptPath { $true } # Path rejection is covered in the path tests.
 function Start-WuTranscript {
     param([switch]$EmitStatus)
     $modeTestState.Logging++

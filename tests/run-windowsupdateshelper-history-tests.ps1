@@ -214,8 +214,11 @@ $tests = @(
       function Start-Transcript { param($Path, [switch]$Force) }
       function Stop-Transcript {}
 
-      $normalOutput = & $scriptPath -ListRecentLogs 6>&1 | Out-String
-      $debugOutput = & $scriptPath -ListRecentLogs -Debug 6>&1 | Out-String
+      $ast = [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
+      $pathCheck = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-WuProtectedScriptPath' }, $false)
+      $entry = [scriptblock]::Create($ast.Extent.Text.Replace($pathCheck.Extent.Text, 'function Test-WuProtectedScriptPath { $true }'))
+      $normalOutput = & $entry -ListRecentLogs 6>&1 | Out-String
+      $debugOutput = & $entry -ListRecentLogs -Debug 6>&1 | Out-String
 
       Assert-Equal ($taskCleanup -join ',') '\WindowsUpdateHelper-ForcedReboot,\WindowsUpdateHelper-ForcedReboot' 'Expected both runs to clean up only the root forced-reboot task.'
 

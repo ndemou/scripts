@@ -12,10 +12,13 @@ $scriptPath = Join-Path $PSScriptRoot '..\WindowsUpdatesHelper.ps1'
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw $parseErrors[0] }
+$pathCheck = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-WuProtectedScriptPath' }, $false)
+# The fake status script and its worker deliberately run from memory or a temporary folder.
+$testSource = $ast.Extent.Text.Replace($pathCheck.Extent.Text, 'function Test-WuProtectedScriptPath { $true }')
 $scanProcess = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-WuStatusScanProcess' }, $true)
 . ([scriptblock]::Create(($scanProcess.Extent.Text -replace '^function Invoke-WuStatusScanProcess', 'function Invoke-TestWuStatusScanProcess')))
 # Use fake WUA in-process for most tests and a short deadline for worker integration tests.
-$statusScript = [scriptblock]::Create($ast.Extent.Text.Replace($scanProcess.Extent.Text, @'
+$statusScript = [scriptblock]::Create($testSource.Replace($scanProcess.Extent.Text, @'
 function Invoke-WuStatusScanProcess($ScriptPath, $Mode, $TimeoutSeconds, [switch]$TraceStages) {
     $statusTestState.Timeouts += $TimeoutSeconds
     if ($statusTestState.SearchTimedOut) { throw [TimeoutException]::new('Simulated timeout') }
@@ -308,7 +311,7 @@ $expectedStages = [ordered]@{
 try {
     foreach ($stall in $expectedStages.Keys) {
         [IO.File]::Delete($workerIdFile)
-        [IO.File]::WriteAllText($workerFile, $ast.Extent.Text.Replace($searcherDefinition.Extent.Text, $fakeSearcher.Replace('TEST_STALL', $stall)), [Text.UTF8Encoding]::new($true))
+        [IO.File]::WriteAllText($workerFile, $testSource.Replace($searcherDefinition.Extent.Text, $fakeSearcher.Replace('TEST_STALL', $stall)), [Text.UTF8Encoding]::new($true))
         $statusTestState.Output = @()
         $returnedUpdates = [Collections.Generic.List[object]]::new()
         $testStarted = [DateTimeOffset]::Now
@@ -332,7 +335,7 @@ try {
         Assert-True (-not $worker -or $worker.WaitForExit(3000)) "$stall timeout must terminate its child process."
     }
 
-    [IO.File]::WriteAllText($workerFile, $ast.Extent.Text.Replace($searcherDefinition.Extent.Text, $fakeSearcher.Replace('TEST_STALL', 'None')), [Text.UTF8Encoding]::new($true))
+    [IO.File]::WriteAllText($workerFile, $testSource.Replace($searcherDefinition.Extent.Text, $fakeSearcher.Replace('TEST_STALL', 'None')), [Text.UTF8Encoding]::new($true))
     $statusTestState.Output = @()
     $successful = @(& $statusScript -Status Offline -Debug)
     Assert-True ($successful.Count -eq 1 -and $successful[0].UpdateID -eq 'downloaded') 'A successful worker must still return its normal output object.'
