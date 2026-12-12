@@ -10,7 +10,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($helper, [ref]$null, [
 class WuPathTestDevice {
     static [string] GetTarget([string]$Name) { return '\Device\HarddiskVolume1' }
 }
-foreach ($name in 'Test-ProtectedFilePath', 'Show-WuUnsafeScriptPath', 'Show-WuParentFolderRepair') {
+foreach ($name in 'Test-ProtectedFilePath', 'Show-UnprotectedPathHelp', 'Show-UnprotectedParentHelp') {
     $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
     . ([scriptblock]::Create($definition.Extent.Text.Replace('ProtectedFilePathNative', 'WuPathTestDevice')))
 }
@@ -36,10 +36,12 @@ foreach ($file in 'helpers-files.ps1', 'helpers-processes.ps1', 'Update-GetHealt
 # Supply controlled volume metadata and ACLs without changing real permissions.
 $fixture = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())))
 try {
-    function Get-CimInstance { param($ClassName, $Filter) [pscustomobject]@{ DriveType = 3; FileSystem = 'NTFS'; DeviceID = '\\?\Volume{00000000-0000-0000-0000-000000000001}\' } }
+    $script:volumeReads = $script:aclReads = 0
+    function Get-CimInstance { param($ClassName, $Filter) $script:volumeReads++; [pscustomobject]@{ DriveType = 3; FileSystem = 'NTFS'; DeviceID = '\\?\Volume{00000000-0000-0000-0000-000000000001}\' } }
     $unsafePath = ''
     function Get-Acl {
         param($LiteralPath)
+        $script:aclReads++
         $acl = [Security.AccessControl.FileSecurity]::new()
         $sddl = if ($unsafePath -and $LiteralPath.EndsWith("::$unsafePath")) { 'O:BAD:P(A;;FW;;;BU)' } else { 'O:BAD:P(A;;FA;;;BA)(A;;FRFX;;;BU)' }
         $acl.SetSecurityDescriptorSddlForm($sddl)
@@ -53,6 +55,28 @@ try {
         $protected = Test-ProtectedFilePath $path -FailureReason ([ref]$reason)
         Assert-True $protected "Expected to accept $name with protected ACLs. $reason"
     }
+    # One volume lookup and one ACL read per distinct component in a batch.
+    $verified = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $script:volumeReads = $script:aclReads = 0
+    foreach ($file in 'update.ps1','notes.txt','LICENSE','notes.txt','update.ps1') {
+        $candidate = Join-Path $fixture.FullName $file
+        Assert-True (Test-ProtectedFilePath $candidate -VerifiedPaths $verified) "Rejected $candidate"
+    }
+    $expectedReads = $fixture.FullName.Split('\').Count + 3
+    Assert-True ($script:aclReads -eq $expectedReads -and $script:volumeReads -eq 1) "Repeated work: $script:aclReads ACLs / $script:volumeReads volume reads."
+    Assert-True (-not (Test-ProtectedFilePath $candidate -Directory -VerifiedPaths $verified)) 'File cache hit bypassed a directory check.'
+    $unsafePath = $candidate
+    $verified.Clear()
+    Assert-True (-not (Test-ProtectedFilePath $candidate -VerifiedPaths $verified)) 'A new pass reused stale privileges.'
+    Assert-True (-not (Test-ProtectedFilePath $candidate -VerifiedPaths $verified)) 'A failure was cached as a success.'
+    $unsafePath = ''
+    Assert-True (Test-ProtectedFilePath $candidate -VerifiedPaths $verified) 'Failed check poisoned the cache.'
+    $verified.Clear()
+    $unsafePath = $candidate
+    Assert-True (Test-ProtectedFilePath $candidate -VerifiedPaths $verified -AdditionalTrustedSids 'S-1-5-32-545') 'Explicit trust was ignored.'
+    Assert-True (-not (Test-ProtectedFilePath $candidate -VerifiedPaths $verified)) 'Explicit trust leaked to a normal check.'
+    $unsafePath = ''
+
     foreach ($unsafePath in $path, $fixture.FullName) {
         $reason = $null
         $blocked = $null
@@ -120,7 +144,7 @@ function Test-Menu([string[]]$Answers, [bool]$CanPrompt = $true, [string]$Path =
         Assert-True (-not ($messages | Where-Object Foreground -eq Cyan)) 'Commands must appear only after a choice.'
         $inputQueue.Dequeue()
     }
-    Show-WuUnsafeScriptPath -Path $Path -Reason 'Untrusted owner' -AclFailurePath $Blocked -CanPrompt:$CanPrompt
+    Show-UnprotectedPathHelp -Path $Path -Reason 'Untrusted owner' -AclFailurePath $Blocked -CanPrompt:$CanPrompt
     Assert-True ($inputQueue.Count -eq 0) 'The menu failed to read the expected input.'
     Assert-True (@($messages | Where-Object Text -eq 'Choice prompt').Count -eq @($Answers | Where-Object { $null -ne $_ }).Count) 'Unexpected number of prompts.'
     Assert-True ($messages[0].Foreground -eq 'White' -and $messages[0].Background -eq 'DarkRed' -and $messages[0].Text.Contains('Untrusted owner')) 'Expected a white-on-dark-red explanation.'

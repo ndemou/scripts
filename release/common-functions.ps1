@@ -10,8 +10,8 @@ From the scripts checkout, with GetComputerHealth checked out beside it, run
     .\release\Sync-EmbeddedFunctions.ps1 -Check
 
 The sync tool parses this file without executing it. It embeds the selected
-functions in helpers-files.ps1, helpers-processes.ps1, WindowsUpdatesHelper.ps1
-and the GetComputerHealth updater, then copies the entire updater back here
+functions in standalone downloads and the GetComputerHealth scripts,
+then copies the entire updater back here
 to the scripts repository root. Edit updater-specific code in GetComputerHealth.
 Review both checkouts. Use -GetComputerHealthRoot for a different checkout path.
 
@@ -112,6 +112,9 @@ function Test-ProtectedFilePath {
     Receives the path with an untrusted owner or unsafe permissions.
     .PARAMETER Directory
     Check an existing directory and its ancestors instead of a file.
+    .PARAMETER VerifiedPaths
+    Optional case-sensitive cache for one read-only pass on one computer.
+    Start empty and discard it after installing or replacing files.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -121,7 +124,8 @@ function Test-ProtectedFilePath {
         [string[]]$AdditionalTrustedSids = @(),
         [ref]$FailureReason,
         [ref]$AclFailurePath,
-        [switch]$Directory
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
     )
 
     $ErrorActionPreference = 'Stop'
@@ -156,14 +160,17 @@ function Test-ProtectedFilePath {
         }
 
         $root = [IO.Path]::GetPathRoot($Path)
-        $letter = $root.Substring(0,2)
-        $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
-        if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
-            throw "File must reside on a local fixed NTFS volume: $root"
-        }
+        # Never share results across different trust policies.
+        if ($AdditionalTrustedSids) { $VerifiedPaths = $null }
+        if ($null -eq $VerifiedPaths -or -not $VerifiedPaths.Contains("D|$root")) {
+            $letter = $root.Substring(0,2)
+            $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
+            if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
+                throw "File must reside on a local fixed NTFS volume: $root"
+            }
 
-        if (-not ('ProtectedFilePathNative' -as [type])) {
-            Add-Type -TypeDefinition @'
+            if (-not ('ProtectedFilePathNative' -as [type])) {
+                Add-Type -TypeDefinition @'
 using System;
 using System.Text;
 using System.ComponentModel;
@@ -179,19 +186,20 @@ public static class ProtectedFilePathNative {
     }
 }
 '@
-        }
+            }
 
-        $volumeId = $volumes[0].DeviceID
-        if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
-            throw "Cannot establish volume identity: $root"
-        }
+            $volumeId = $volumes[0].DeviceID
+            if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+                throw "Cannot establish volume identity: $root"
+            }
 
-        $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
-        $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
-        $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
+            $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
+            $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+            $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
 
-        if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
-            throw "Redirected or substituted drive letter: $letter"
+            if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
+                throw "Redirected or substituted drive letter: $letter"
+            }
         }
 
         [int]$readOnlyMask = [int]::MinValue -bor 0x201200A9
@@ -199,6 +207,9 @@ public static class ProtectedFilePathNative {
         $current = $root
         for ($i = 0; $i -le $parts.Count; $i++) {
             $isFile = -not $Directory -and $i -eq $parts.Count
+            if ($i -gt 0) { $current = [IO.Path]::Combine($current,$parts[$i-1]) }
+            $key = if ($isFile) { "F|$current" } else { "D|$current" }
+            if ($null -ne $VerifiedPaths -and $VerifiedPaths.Contains($key)) { continue }
             $attributes = [IO.File]::GetAttributes($current)
 
             if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
@@ -248,15 +259,30 @@ public static class ProtectedFilePathNative {
             }
 
             Write-Verbose "Protected: $current"
-            if ($i -lt $parts.Count) {
-                $current = [IO.Path]::Combine($current, $parts[$i])
-            }
+            if ($null -ne $VerifiedPaths) { [void]$VerifiedPaths.Add($key) }
         }
         return $true
     } catch {
         if ($FailureReason) { $FailureReason.Value = $_.Exception.Message }
         Write-Verbose "Protection check failed: $($_.Exception.Message)"
         return $false
+    }
+}
+
+function Assert-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Stops before using a file or directory with an unsafe path.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+        throw "Cannot use '$Path'. $reason"
     }
 }
 
@@ -267,14 +293,17 @@ function New-ProtectedDirectory {
     Checks existing directories without changing their permissions.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Path)
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
 
     $ErrorActionPreference = 'Stop'
     if ($Path -notmatch '^[A-Za-z]:\\') { throw "Expected an absolute local path: $Path" }
     $directory = [IO.DirectoryInfo]::new($Path)
     if (-not $directory.Exists) {
         if (-not $directory.Parent) { throw "Cannot create drive root '$Path'." }
-        New-ProtectedDirectory -Path $directory.Parent.FullName
+        New-ProtectedDirectory -Path $directory.Parent.FullName -VerifiedPaths $VerifiedPaths
 
         # Set the protected DACL at creation, before writing anything inside.
         $acl = [Security.AccessControl.DirectorySecurity]::new()
@@ -287,9 +316,216 @@ function New-ProtectedDirectory {
     }
 
     $reason = $null
-    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -FailureReason ([ref]$reason))) {
+    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
         throw "Cannot use directory '$Path'. $reason"
     }
+}
+
+function Show-UnprotectedParentHelp {
+    param([string]$Folder)
+
+    # Limit the suggested parent change to ordinary tool folders created under a
+    # drive root. Never reset a profile, system directory, or custom subtree.
+    $quoted = [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Folder)
+    $item = Get-Item -LiteralPath $Folder -Force -ErrorAction Stop
+    $acl = Get-Acl -LiteralPath $Folder -ErrorAction Stop
+    # Match the default inherited drive permissions before offering a repair.
+    # The last ACE is inherit-only. Keep it for siblings such as IT\log and IT\data.
+    $defaultAccess = 'D:(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)(A;ID;0x1301bf;;;AU)(A;OICIIOID;SDGXGWGR;;;AU)'
+    if (-not $item.Parent -or $item.Parent.Parent -or
+        $item.Name -in 'Windows','Users','ProgramData','Program Files','Program Files (x86)' -or
+        ($item.Attributes -band ([IO.FileAttributes]::System -bor [IO.FileAttributes]::ReparsePoint)) -or
+        $acl.GetSecurityDescriptorSddlForm('Access') -ne $defaultAccess) {
+        Write-Host 'Review the owner and permissions with an administrator before changing this parent.'
+        Write-Host "Get-Acl -LiteralPath '$quoted' | Format-List Owner, AccessToString" -ForegroundColor Cyan
+        return
+    }
+
+    $original = $acl.GetSecurityDescriptorSddlForm('Owner, Access')
+    $proposed = 'O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICIIO;SDGXGWGR;;;AU)'
+    Write-Host @"
+
+Only use these commands if $Folder is a dedicated administrative tools folder.
+They make Administrators the owner, stop inheritance from the drive root, and remove
+the default Authenticated Users Modify grant on this folder only. Existing rules
+for child folders are preserved. Run in PowerShell as administrator, then retry
+the script to check the rest of the path.
+"@
+    Write-Host @"
+
+& {
+    `$ErrorActionPreference = 'Stop'
+    `$folder = '$quoted'
+    `$sections = [Security.AccessControl.AccessControlSections]'Owner, Access'
+    if ((Get-Item -LiteralPath `$folder -Force).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Folder is a link.' }
+    `$acl = Get-Acl -LiteralPath `$folder
+    if (`$acl.GetSecurityDescriptorSddlForm(`$sections) -ne '$original') { throw 'Permissions changed. Check the path again.' }
+    `$acl.SetSecurityDescriptorSddlForm('$proposed', `$sections)
+    Set-Acl -LiteralPath `$folder -AclObject `$acl
+}
+"@ -ForegroundColor Cyan
+}
+
+function Show-UnprotectedPathHelp {
+    param([string]$Path, [string]$Reason, [string]$AclFailurePath, [switch]$CanPrompt)
+
+    Write-Host @"
+This script will NOT run if it's not saved in a secure directory.
+
+  Script: $Path
+  Path check: $Reason
+
+You must save it in a folder with tight security rights (only SYSTEM
+and BUILTIN\Administrators should have write access). If you don't,
+a non-admin user can modify it and gain elevated privileges.
+"@ -ForegroundColor White -BackgroundColor DarkRed
+
+    if (-not $CanPrompt) { return }
+    Write-Host
+    Write-Host '1. Move the script to Program Files'
+    $folder = [IO.Path]::GetDirectoryName($Path)
+    $parentFailed = $AclFailurePath -and $AclFailurePath -ne $folder -and $AclFailurePath -ne $Path
+    if ($parentFailed) {
+        Write-Host "2. Review the parent folder that failed the check ($AclFailurePath)"
+    } else {
+        Write-Host '2. Secure the current folder and script'
+    }
+    Write-Host
+    do {
+        try { $choice = Read-Host 'Type 1 or 2 to get help, or press Enter to exit' -ErrorAction Stop }
+        catch { return } # Hosts started with -NonInteractive cannot read input.
+        if ([string]::IsNullOrWhiteSpace($choice)) { return }
+        $choice = $choice.Trim()
+    } until ($choice -in '1', '2')
+
+    Write-Host
+    if ($choice -eq '2' -and (-not $AclFailurePath -or $AclFailurePath -eq [IO.Path]::GetPathRoot($Path))) {
+        Write-Host 'Changing the script folder cannot resolve this check. Review the reported error before retrying.'
+        return
+    }
+    if ($choice -eq '2' -and $parentFailed) {
+        Write-Host "Securing $folder alone cannot fix the permissions on $AclFailurePath."
+        Write-Host 'Use option 1 for shared, system, or user profile folders.'
+        Show-UnprotectedParentHelp -Folder $AclFailurePath
+        return
+    }
+    Write-Host 'Run the following commands in PowerShell as administrator.'
+    if ($choice -eq '1') {
+        Write-Host 'This creates a new folder and stops if that folder already exists.'
+        $steps = @'
+    $folder = Join-Path $env:ProgramFiles ([IO.Path]::GetFileNameWithoutExtension($source))
+    $null = New-Item -ItemType Directory -Path $folder
+    $file = Join-Path $folder ([IO.Path]::GetFileName($source))
+'@
+    } else {
+        Write-Host @'
+Use this only for a permanent folder dedicated to this script. The folder permissions
+will also apply to contents that inherit them. Every parent must already be protected.
+For Downloads, Temp, a user profile, or a shared folder, use option 1.
+'@
+        $steps = @'
+    $file = $source
+    $folder = Split-Path -LiteralPath $file
+    $directory = Get-Item -LiteralPath $folder -Force
+    if (-not $directory.Parent) { throw 'Choose a dedicated folder instead of the drive root.' }
+    while ($directory) {
+        if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Choose a path without links or junctions.' }
+        $directory = $directory.Parent
+    }
+'@
+    }
+
+    $quotedPath = [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Path)
+    Write-Host
+    $commands = @(
+        '& {'
+        "    `$ErrorActionPreference = 'Stop'"
+        "    `$source = '$quotedPath'"
+        '    if ((Get-Item -LiteralPath $source -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw ''Use a regular script file.'' }'
+        $steps
+        @'
+
+    # Administrators own both objects. Administrators and SYSTEM have full control.
+    # Standard users can read and execute. The folder permissions apply to new files.
+    $acl = Get-Acl -LiteralPath $folder
+    $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FRFX;;;BU)')
+    Set-Acl -LiteralPath $folder -AclObject $acl
+'@
+        # A fresh copy cannot retain writable handles or hard links to the original.
+        if ($choice -eq '1') { '    Copy-Item -LiteralPath $source -Destination $file' }
+        @'
+    $acl = Get-Acl -LiteralPath $file
+    $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;BU)')
+    Set-Acl -LiteralPath $file -AclObject $acl
+'@
+        if ($choice -eq '1') { '    Remove-Item -LiteralPath $source' }
+        '    Write-Host "Run the script again to check the full path: $file"'
+        '}'
+    )
+    Write-Host ($commands -join [Environment]::NewLine) -ForegroundColor Cyan
+}
+
+function Test-CanPromptForPath {
+    return [Environment]::UserInteractive -and
+        -not [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -and
+        $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected -and
+        -not ([Environment]::GetCommandLineArgs() -match '^-(?:noni|noninteractive)$')
+}
+
+function Save-VerifiedScriptDownload {
+    <#
+    .SYNOPSIS
+    Checks a staged GitHub Pages download against the same file on the
+    repository's master branch over HTTPS. Both sources must agree.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $ErrorActionPreference = 'Stop'
+    $name = [IO.Path]::GetFileName($Path)
+    if ($name -notmatch '^[a-z0-9._-]+\.ps1$') { throw "Invalid script name: $name" }
+    Assert-ProtectedFilePath -Path ([IO.Path]::GetDirectoryName($Path)) -Directory
+    if (Test-Path -LiteralPath $Path) { throw "Expected a new staging file: $Path" }
+    $download = "$Path.$([guid]::NewGuid()).download"
+    $reference = "$download.check"
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "https://ndemou.github.io/scripts/$name" -OutFile $download -MaximumRedirection 0
+        Assert-ProtectedFilePath $download
+        Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/ndemou/scripts/master/$name" -OutFile $reference -MaximumRedirection 0
+        if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne
+            (Get-FileHash -LiteralPath $reference -Algorithm SHA256).Hash) {
+            throw "Published file differs from the repository. Refusing to install $name."
+        }
+        [IO.File]::Move($download, $Path)
+    } finally {
+        [IO.File]::Delete($download)
+        [IO.File]::Delete($reference)
+    }
+}
+
+function Test-PrivilegedProcess {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return $id.IsSystem -or [Security.Principal.WindowsPrincipal]::new($id).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Assert-HealthScriptPath {
+    # Never accept a command-line opt-out when actually running elevated.
+    param([Parameter(Mandatory)][string]$Path, [switch]$Directory)
+    if ($null -ne $healthVerifiedPaths) {
+        Assert-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $healthVerifiedPaths
+    }
+}
+
+function Get-PathProtectionSource {
+    param([switch]$Health)
+    # Transfer the already loaded checks to a worker or remote runspace.
+    $names = 'Test-ProtectedFilePath','Assert-ProtectedFilePath','New-ProtectedDirectory'
+    if ($Health) { $names += 'Test-PrivilegedProcess','Assert-HealthScriptPath' }
+    $definitions = foreach ($name in $names) {
+        (Get-Command -CommandType Function -Name $name -ErrorAction Stop).ScriptBlock.Ast.Extent.Text
+    }
+    return ($definitions -join [Environment]::NewLine)
 }
 
 function New-ScheduledTaskForPSScript {

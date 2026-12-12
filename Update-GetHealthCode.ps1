@@ -280,6 +280,9 @@ function Test-ProtectedFilePath {
     Receives the path with an untrusted owner or unsafe permissions.
     .PARAMETER Directory
     Check an existing directory and its ancestors instead of a file.
+    .PARAMETER VerifiedPaths
+    Optional case-sensitive cache for one read-only pass on one computer.
+    Start empty and discard it after installing or replacing files.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -289,7 +292,8 @@ function Test-ProtectedFilePath {
         [string[]]$AdditionalTrustedSids = @(),
         [ref]$FailureReason,
         [ref]$AclFailurePath,
-        [switch]$Directory
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
     )
 
     $ErrorActionPreference = 'Stop'
@@ -324,14 +328,17 @@ function Test-ProtectedFilePath {
         }
 
         $root = [IO.Path]::GetPathRoot($Path)
-        $letter = $root.Substring(0,2)
-        $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
-        if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
-            throw "File must reside on a local fixed NTFS volume: $root"
-        }
+        # Never share results across different trust policies.
+        if ($AdditionalTrustedSids) { $VerifiedPaths = $null }
+        if ($null -eq $VerifiedPaths -or -not $VerifiedPaths.Contains("D|$root")) {
+            $letter = $root.Substring(0,2)
+            $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
+            if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
+                throw "File must reside on a local fixed NTFS volume: $root"
+            }
 
-        if (-not ('ProtectedFilePathNative' -as [type])) {
-            Add-Type -TypeDefinition @'
+            if (-not ('ProtectedFilePathNative' -as [type])) {
+                Add-Type -TypeDefinition @'
 using System;
 using System.Text;
 using System.ComponentModel;
@@ -347,19 +354,20 @@ public static class ProtectedFilePathNative {
     }
 }
 '@
-        }
+            }
 
-        $volumeId = $volumes[0].DeviceID
-        if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
-            throw "Cannot establish volume identity: $root"
-        }
+            $volumeId = $volumes[0].DeviceID
+            if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+                throw "Cannot establish volume identity: $root"
+            }
 
-        $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
-        $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
-        $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
+            $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
+            $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+            $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
 
-        if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
-            throw "Redirected or substituted drive letter: $letter"
+            if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
+                throw "Redirected or substituted drive letter: $letter"
+            }
         }
 
         [int]$readOnlyMask = [int]::MinValue -bor 0x201200A9
@@ -367,6 +375,9 @@ public static class ProtectedFilePathNative {
         $current = $root
         for ($i = 0; $i -le $parts.Count; $i++) {
             $isFile = -not $Directory -and $i -eq $parts.Count
+            if ($i -gt 0) { $current = [IO.Path]::Combine($current,$parts[$i-1]) }
+            $key = if ($isFile) { "F|$current" } else { "D|$current" }
+            if ($null -ne $VerifiedPaths -and $VerifiedPaths.Contains($key)) { continue }
             $attributes = [IO.File]::GetAttributes($current)
 
             if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
@@ -416,15 +427,30 @@ public static class ProtectedFilePathNative {
             }
 
             Write-Verbose "Protected: $current"
-            if ($i -lt $parts.Count) {
-                $current = [IO.Path]::Combine($current, $parts[$i])
-            }
+            if ($null -ne $VerifiedPaths) { [void]$VerifiedPaths.Add($key) }
         }
         return $true
     } catch {
         if ($FailureReason) { $FailureReason.Value = $_.Exception.Message }
         Write-Verbose "Protection check failed: $($_.Exception.Message)"
         return $false
+    }
+}
+
+function Assert-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Stops before using a file or directory with an unsafe path.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+        throw "Cannot use '$Path'. $reason"
     }
 }
 
@@ -435,14 +461,17 @@ function New-ProtectedDirectory {
     Checks existing directories without changing their permissions.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Path)
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
 
     $ErrorActionPreference = 'Stop'
     if ($Path -notmatch '^[A-Za-z]:\\') { throw "Expected an absolute local path: $Path" }
     $directory = [IO.DirectoryInfo]::new($Path)
     if (-not $directory.Exists) {
         if (-not $directory.Parent) { throw "Cannot create drive root '$Path'." }
-        New-ProtectedDirectory -Path $directory.Parent.FullName
+        New-ProtectedDirectory -Path $directory.Parent.FullName -VerifiedPaths $VerifiedPaths
 
         # Set the protected DACL at creation, before writing anything inside.
         $acl = [Security.AccessControl.DirectorySecurity]::new()
@@ -455,7 +484,7 @@ function New-ProtectedDirectory {
     }
 
     $reason = $null
-    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -FailureReason ([ref]$reason))) {
+    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
         throw "Cannot use directory '$Path'. $reason"
     }
 }
@@ -735,6 +764,20 @@ boundaries).
   Write-Host "Unregister-ScheduledTask -TaskPath '$taskPathWithSlash' -TaskName '$TaskName' -Confirm:`$false"
 
   $task
+}
+
+function Test-PrivilegedProcess {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return $id.IsSystem -or [Security.Principal.WindowsPrincipal]::new($id).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Assert-HealthScriptPath {
+    # Never accept a command-line opt-out when actually running elevated.
+    param([Parameter(Mandatory)][string]$Path, [switch]$Directory)
+    if ($null -ne $healthVerifiedPaths) {
+        Assert-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $healthVerifiedPaths
+    }
 }
 #endregion Generated functions
 
@@ -1544,6 +1587,7 @@ function Invoke-DiskFormatMigrations {
 
       try {
         $backups = @(Backup-DiskFormatMigrationFolders -RootDir $RootDir -TopFolders $modifiedTopFolders -FromVersion $currentDiskFormat -ToVersion $migration.Version)
+        Assert-HealthScriptPath $migration.Path
         $result = Invoke-DiskFormatMigrationScript -ScriptPath $migration.Path -WorkingDirectory $RootDir
 
         if ($result.ExitCode -eq 0) {
@@ -1592,10 +1636,7 @@ Starts transcript logging for the updater when possible.
   param()
 
   try {
-    $tempRoot = $env:TEMP
-    if ([string]::IsNullOrWhiteSpace($tempRoot)) {
-      $tempRoot = [System.IO.Path]::GetTempPath()
-    }
+    $tempRoot = $LOG_DIR
     $script:UpdateTranscriptTempPath = Join-Path $tempRoot ("Update-GetHealthCode-{0}.transcript.log" -f [guid]::NewGuid().ToString())
 
     Start-Transcript -Path $script:UpdateTranscriptTempPath -Force -ErrorAction Stop | Out-Null
@@ -1645,10 +1686,6 @@ Moves a completed updater transcript from temp storage into the log folder.
       return
     }
 
-    if (-not (Test-Path -LiteralPath $LOG_DIR -PathType Container)) {
-      New-ProtectedDirectory -Path $LOG_DIR
-    }
-
     $timestampText = $script:UpdateTranscriptTimestamp.ToString('yyyy-MM-dd_HH.mm.ss.fff')
     $script:UpdateTranscriptFinalPath = Join-Path $LOG_DIR ("Update-GetHealthCode-{0}.log" -f $timestampText)
     Move-Item -LiteralPath $script:UpdateTranscriptTempPath -Destination $script:UpdateTranscriptFinalPath -Force -ErrorAction Stop
@@ -1662,23 +1699,18 @@ Moves a completed updater transcript from temp storage into the log folder.
 function New-UpdateStagingDirectory {
 <#
 .SYNOPSIS
-Creates a temporary directory owned by this update and returns its full path.
-.OUTPUTS
-System.String. The full path of the created directory under $env:TEMP.
+Creates a fresh staging directory under the verified update cache.
 #>
   [CmdletBinding()]
-  param()
+  param([Parameter(Mandatory)][string]$Parent)
 
-  $tempRoot = $env:TEMP
-  if ([string]::IsNullOrWhiteSpace($tempRoot)) {
-    $tempRoot = [System.IO.Path]::GetTempPath()
+  $path = Join-Path $Parent ('gch-' + [IO.Path]::GetRandomFileName())
+  if ($null -ne $healthVerifiedPaths) {
+    New-ProtectedDirectory -Path $path -VerifiedPaths $healthVerifiedPaths
+  } else {
+    $null = New-Item -ItemType Directory -Path $path -ErrorAction Stop
   }
-
-  # Windows PowerShell's .NET ZIP APIs can hit MAX_PATH with long temporary paths.
-  $path = Join-Path $tempRoot ('gch-' + [System.IO.Path]::GetRandomFileName())
-  $directory = New-Item -ItemType Directory -Path $path -ErrorAction Stop
-  Write-Verbose "Temporary directory ready: '$($directory.FullName)'"
-  return $directory.FullName
+  return $path
 }
 
 function Convert-GitHubRepoUrlToSlug {
@@ -2030,6 +2062,7 @@ Hashtable with keys: SourceFullPath, ZipLastWriteTimeIso, CachedZipPath, ZipSha2
     $samePath = ($cachedZipPath.TrimEnd('\') -ieq $sourceFullPath.TrimEnd('\'))
   }
 
+  if (Test-Path -LiteralPath $cachedZipPath) { Assert-HealthScriptPath $cachedZipPath }
   if ($samePath) {
     Write-Verbose "Manual update zip already in cache path '$cachedZipPath'; skipping copy"
   } else {
@@ -2129,6 +2162,7 @@ System.Collections.Hashtable with keys RootPath and ZipPath.
     return $root
   }
 
+  if (Test-Path -LiteralPath $zipPath) { Assert-HealthScriptPath $zipPath }
   if ($ForceDownload -or (-not (Test-Path -LiteralPath $zipPath -PathType Leaf))) {
     Invoke-DownloadReleaseZip -Uri $release.zipball_url -OutFile $zipPath -Headers $headers
   } else {
@@ -2297,9 +2331,16 @@ $false - No change occurred or the operation failed.
     [Parameter(Mandatory=$true)][hashtable]$FileTimings
   )
 
+  $releaseFile = [System.IO.FileInfo]::new([System.IO.Path]::Combine($SourcePath, $FileName))
+  $finalFile = [System.IO.FileInfo]::new([System.IO.Path]::Combine($DestinationPath, $FileName))
+  # Reject unsafe source and destination paths even if the hashes match.
+  Assert-HealthScriptPath $releaseFile.FullName
+  if ($null -ne $healthVerifiedPaths -or -not $finalFile.Directory.Exists) {
+    New-ProtectedDirectory -Path $finalFile.DirectoryName -VerifiedPaths $healthVerifiedPaths
+  }
+  if ($finalFile.Exists) { Assert-HealthScriptPath $finalFile.FullName }
+
   try {
-    $releaseFile = [System.IO.FileInfo]::new([System.IO.Path]::Combine($SourcePath, $FileName))
-    $finalFile = [System.IO.FileInfo]::new([System.IO.Path]::Combine($DestinationPath, $FileName))
     if (-not $releaseFile.Exists) {
       throw "Expected file not found in release zip: $FileName"
     }
@@ -2342,16 +2383,15 @@ $false - No change occurred or the operation failed.
   }
 
   try {
-    if (-not $finalFile.Directory.Exists) {
-      New-ProtectedDirectory -Path $finalFile.DirectoryName
-    }
     Copy-UpdateFile -Source $releaseFile.FullName -Destination $finalFile.FullName -Timer $FileTimings.Copy
-    Write-Verbose "Updated '$($finalFile.FullName)'"
-    return $true
   } catch {
     Write-Warning ("Failed to update {0}: {1}" -f $finalFile.FullName, $_.Exception.Message)
     return $false
   }
+  if ($null -ne $healthVerifiedPaths) { [void]$healthVerifiedPaths.Remove("F|$($finalFile.FullName)") }
+  Assert-HealthScriptPath $finalFile.FullName
+  Write-Verbose "Updated '$($finalFile.FullName)'"
+  return $true
 }
 
 function Install-ReleaseFilesFromSource {
@@ -2477,6 +2517,21 @@ if ($ScheduleDailyInvokationAt) {
   return
 }
 
+# Non-elevated runs cannot provision an administrator-owned installation.
+# For privileged runs, validate existing directories as well as missing ones.
+$healthVerifiedPaths = $null
+if (Test-PrivilegedProcess) {
+  $healthVerifiedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+}
+foreach ($dir in $DEST_DIR, $BAK_DIR, $CFG_DIR, $LOG_DIR, (Join-Path $ROOT_DIR 'data')) {
+  if ($null -ne $healthVerifiedPaths -or -not (Test-Path -LiteralPath $dir -PathType Container)) {
+    New-ProtectedDirectory -Path $dir -VerifiedPaths $healthVerifiedPaths
+  }
+}
+foreach ($file in $GCH_CONFIG_PATH, $LATEST_RELEASE_METADATA_CACHE_PATH) {
+  if (Test-Path -LiteralPath $file) { Assert-HealthScriptPath $file }
+}
+
 Start-UpdateTranscript
 $ownedTempPath = $null
 try {
@@ -2486,27 +2541,6 @@ try {
   Write-Verbose "$passLabel Starting Update-GetHealthCode"
   Write-Verbose "$passLabel Parameters: Reinstall=$Reinstall UpdateFromZip='$UpdateFromZip' Version='$Version' ForceRefreshReleaseMetadata=$ForceRefreshReleaseMetadata ConfigSupplied=$($null -ne $Config) SelfRerunCount=$SelfRerunCount PersistReleaseMarker='$PersistReleaseMarker'"
   Write-UpdateEvent "$passLabel Parameters: Reinstall=$Reinstall UpdateFromZip='$UpdateFromZip' Version='$Version' ForceRefreshReleaseMetadata=$ForceRefreshReleaseMetadata ConfigSupplied=$($null -ne $Config) SelfRerunCount=$SelfRerunCount PersistReleaseMarker='$PersistReleaseMarker'"
-  if (-not (Test-Path $DEST_DIR)) {
-    Write-Verbose "Creating destination directory '$DEST_DIR'"
-    New-ProtectedDirectory -Path $DEST_DIR
-  } else {
-    Write-Verbose "Destination directory already exists: '$DEST_DIR'"
-  }
-
-  if (-not (Test-Path $BAK_DIR)) {
-    Write-Verbose "Creating backup/cache directory '$BAK_DIR'"
-    New-ProtectedDirectory -Path $BAK_DIR
-  } else {
-    Write-Verbose "Backup/cache directory already exists: '$BAK_DIR'"
-  }
-
-  if (-not (Test-Path $CFG_DIR)) {
-    Write-Verbose "Creating configuration directory '$CFG_DIR'"
-    New-ProtectedDirectory -Path $CFG_DIR
-  } else {
-    Write-Verbose "Configuration directory already exists: '$CFG_DIR'"
-  }
-
   Write-GchConfigFilesFromInstallConfig -InstallConfig $installConfig -ConfigDirectory $CFG_DIR
   Ensure-GchConfigFile -Path $GCH_CONFIG_PATH -RepoUrl $REPO_URL -ShowAsPostponedWindowDays $SHOW_AS_POSTPONED_WINDOW_DAYS
   $gchConfig = Read-GchConfigFile -Path $GCH_CONFIG_PATH
@@ -2646,11 +2680,12 @@ try {
       $preparedRelease = $StagedRelease
       Write-UpdateEvent "$passLabel Reusing staged release files (download and extraction skipped)"
     } else {
-      $ownedTempPath = New-UpdateStagingDirectory
+      $ownedTempPath = New-UpdateStagingDirectory -Parent $BAK_DIR
       if ($UpdateFromZip) {
         Write-Verbose "$passLabel Updating from provided zip '$UpdateFromZip'"
         Write-UpdateEvent "$passLabel Updating from provided zip '$UpdateFromZip'"
-        $preparedRelease = Expand-ReleaseFromZipFile -ZipPath $UpdateFromZip -TempPath $ownedTempPath
+        Assert-HealthScriptPath $manualUpdateZip.CachedZipPath
+        $preparedRelease = Expand-ReleaseFromZipFile -ZipPath $manualUpdateZip.CachedZipPath -TempPath $ownedTempPath
         Keep-OnlyLatestReleaseZips -CacheDir $BAK_DIR -Pattern $MANUAL_ZIP_CACHE_PATTERN -KeepCount 4
       } else {
         Write-Verbose "$passLabel Updating from latest GitHub release"
@@ -2667,6 +2702,7 @@ try {
     throw "Unable to prepare release zip: $($_.Exception.Message)"
   }
 
+  Assert-HealthScriptPath $releaseRoot -Directory
   $diskFormatMigration = Invoke-DiskFormatMigrations -RootDir $ROOT_DIR -ReleaseRoot $releaseRoot -TargetCodeVersion $versionToInstall
   if ($diskFormatMigration.RanMigrations -and (-not [string]::IsNullOrWhiteSpace($diskFormatMigration.UpdaterPath))) {
     $currentUpdaterPath = Get-NormalizedFileSystemPath -Path $PSCommandPath
@@ -2684,6 +2720,7 @@ try {
         Stop-UpdateTranscript
         $migrationParameters = @{} + $PSBoundParameters
         $migrationParameters.Remove('StagedRelease')
+        Assert-HealthScriptPath $migrationUpdaterPath
         & $migrationUpdaterPath @migrationParameters
         return
       }
@@ -2696,6 +2733,7 @@ try {
     Backup = [System.Diagnostics.Stopwatch]::new()
   }
   $fileReplacementTimer = [System.Diagnostics.Stopwatch]::StartNew()
+  if ($null -ne $healthVerifiedPaths) { $healthVerifiedPaths.Clear() }
   $updated = Replace-FileFromSource -FileName 'Update-GetHealthCode.ps1' -SourcePath $releaseRoot -DestinationPath $DEST_DIR -BackupPath $BAK_DIR -FileTimings $fileTimings
   $appliedUpdate = $updated
   if (-not $updated) {
@@ -2727,6 +2765,7 @@ try {
       $rerunParameters['PersistReleaseMarker'] = $latestReleaseMarker
     }
     # Published releases may still ship an updater that only accepts the ZIP path.
+    Assert-HealthScriptPath $rerunPath
     if ((Get-Command -Name $rerunPath -CommandType ExternalScript).Parameters.ContainsKey('StagedRelease')) {
       $preparedRelease['Marker'] = if ($UpdateFromZip) { $manualUpdateMarker } else { $latestReleaseMarker }
       $preparedRelease['ManualFetchedAt'] = $manualUpdateFetchedAt

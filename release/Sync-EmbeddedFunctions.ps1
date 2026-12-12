@@ -8,7 +8,7 @@ entire scripts copy of Update-GetHealthCode.ps1. See ../DESIGN.md.
 .PARAMETER GetComputerHealthRoot
 Path to the GetComputerHealth checkout. Defaults to a sibling of scripts.
 .PARAMETER UpdaterOnly
-Check just the authoritative updater during a GetComputerHealth release.
+Check the authoritative GetComputerHealth scripts during their release.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Check')]
 param(
@@ -45,7 +45,11 @@ function Get-TopLevelFunctions([string]$Text, [string]$Path) {
 
 $common = Get-TopLevelFunctions ([IO.File]::ReadAllText($source)) $source
 $pathCheck = @('Test-ProtectedFilePath')
-$directories = $pathCheck + 'New-ProtectedDirectory'
+$assertions = $pathCheck + 'Assert-ProtectedFilePath'
+$directories = $assertions + 'New-ProtectedDirectory'
+$health = $assertions + 'Test-PrivilegedProcess' + 'Assert-HealthScriptPath'
+$menu = $pathCheck + 'Show-UnprotectedParentHelp' + 'Show-UnprotectedPathHelp' + 'Test-CanPromptForPath'
+$downloads = $directories + 'Save-VerifiedScriptDownload'
 $scheduledTasks = @('Quote-Win32Arg', 'Join-Win32CommandLine') + $directories + 'New-ScheduledTaskForPSScript'
 $targets = [ordered]@{}
 $upstreamPath = Join-Path $GetComputerHealthRoot $updater
@@ -55,11 +59,17 @@ if (-not (Test-Path -LiteralPath $upstreamPath -PathType Leaf)) {
 $authoritative = (Resolve-Path -LiteralPath $upstreamPath).ProviderPath
 $mirror = Join-Path $root $updater
 if ($authoritative -eq $mirror) { throw 'GetComputerHealthRoot must point to a separate checkout.' }
-$targets[$authoritative] = $scheduledTasks
+$targets[$authoritative] = $scheduledTasks + 'Test-PrivilegedProcess' + 'Assert-HealthScriptPath'
+$targets[(Join-Path $GetComputerHealthRoot 'Get-ComputerHealth.ps1')] = $health
+$targets[(Join-Path $GetComputerHealthRoot 'Invoke-GetComputerHealth.ps1')] = $health + 'New-ProtectedDirectory' + 'Get-PathProtectionSource'
 if (-not $UpdaterOnly) {
-  $targets[(Join-Path $root 'helpers-processes.ps1')] = $scheduledTasks
-  $targets[(Join-Path $root 'helpers-files.ps1')] = $directories
-  $targets[(Join-Path $root 'WindowsUpdatesHelper.ps1')] = $pathCheck
+  $targets[(Join-Path $root 'helpers-processes.ps1')] = $scheduledTasks + 'Get-PathProtectionSource'
+  $targets[(Join-Path $root 'helpers-files.ps1')] = $downloads
+  $targets[(Join-Path $root 'WindowsUpdatesHelper.ps1')] = $menu
+  $targets[(Join-Path $root 'Start-Copy4Toula.ps1')] = $menu
+  $targets[(Join-Path $root 'Install-PrepLapCode.ps1')] = $directories
+  $targets[(Join-Path $root 'prepare-laptop-public-code.ps1')] = $downloads
+  $targets[(Join-Path $root 'update-all-github-ndemou-scripts.ps1')] = $downloads
 }
 
 # Prepare and validate every replacement before writing any file.

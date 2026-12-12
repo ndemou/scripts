@@ -11,6 +11,8 @@ $ErrorActionPreference = 'Stop'
 $script:allowScript = $false
 $script:registered = 0
 $script:started = 0
+function New-ProtectedDirectory { param($Path) }
+function Assert-ProtectedFilePath { param($Path) }
 function Test-ProtectedFilePath {
   param($Path, [ref]$FailureReason)
   if ($Path -ne $script:scriptPath) { throw "Checked the wrong path: $Path" }

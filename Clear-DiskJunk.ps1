@@ -5,6 +5,8 @@ Deletes selected junk files and directories from a copied disk tree, with conser
 
 .DESCRIPTION
 Clear-DiskJunk scans a target path and removes only the junk categories you explicitly allow.
+It rejects roots containing reparse points, skips links during the scan and
+leaves a whole candidate directory alone if it contains a link or cannot be inspected.
 
 By default it runs in conservative mode and targets:
 - browser-caches
@@ -104,7 +106,14 @@ if (-not (Test-Path -LiteralPath $resolvedRoot -PathType Container)) {
     throw "Path not found or not a directory: $resolvedRoot"
 }
 
-$normalizedRoot = [System.IO.Path]::GetFullPath($resolvedRoot).TrimEnd('\')
+$directory = [IO.DirectoryInfo]::new($resolvedRoot)
+$normalizedRoot = $directory.FullName
+while ($directory) {
+    if ($directory.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+        throw "Cannot clean through a reparse point: $($directory.FullName)"
+    }
+    $directory = $directory.Parent
+}
 $normalizedRootLower = $normalizedRoot.ToLowerInvariant()
 $hasDangerous = $IncludeCategory -contains 'DANGEROUS-broad-temp-cache-logs'
 $tmpCutoff = (Get-Date).AddDays(-$TmpOlderThanDays)
@@ -135,7 +144,7 @@ function Convert-ToRelativeUnixPath {
     $fullLower = $full.ToLowerInvariant()
 
     if ($fullLower -eq $RootLower) { return '/' }
-    if (-not $fullLower.StartsWith($RootLower + '\')) {
+    if (-not $fullLower.StartsWith($RootLower.TrimEnd('\') + '\')) {
         throw "Path '$full' is not under root '$Root'"
     }
 
@@ -174,12 +183,18 @@ function Test-IsExcluded {
 function Get-DirLengthSafe {
     param([string]$LiteralPath)
 
+    # Inspect the complete tree before a recursive delete. Refuse even a
+    # nested junction in a candidate cache folder, also on Windows PowerShell.
     $sum = 0L
-    try {
-        foreach ($f in (Get-ChildItem -LiteralPath $LiteralPath -Recurse -Force -File -ErrorAction SilentlyContinue)) {
-            $sum += $f.Length
+    foreach ($item in Get-ChildItem -LiteralPath $LiteralPath -Force -ErrorAction Stop) {
+        if ($item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+            throw "Skipping tree containing reparse point: $($item.FullName)"
         }
-    } catch {
+        if ($item.PSIsContainer) {
+            $sum += Get-DirLengthSafe -LiteralPath $item.FullName
+        } else {
+            $sum += $item.Length
+        }
     }
     $sum
 }
@@ -367,7 +382,12 @@ function Process-Directory {
         return $false
     }
 
-    $bytes = Get-DirLengthSafe -LiteralPath $Dir.FullName
+    try {
+        $bytes = Get-DirLengthSafe -LiteralPath $Dir.FullName
+    } catch {
+        Write-ResultRecord -Kind 'Directory' -Category $action.Category -ItemPath $Dir.FullName -Reason $action.Reason -Bytes 0 -Status 'Skipped' -Message $_.Exception.Message
+        return $true
+    }
 
     if ($PSCmdlet.ShouldProcess($Dir.FullName, 'Remove directory recursively')) {
         try {
@@ -418,6 +438,10 @@ function Walk-Tree {
 
     $children = @(Get-ChildItem -LiteralPath $CurrentPath -Force -ErrorAction SilentlyContinue)
     foreach ($child in $children) {
+        if ($child.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+            Write-Verbose "Skipping reparse point: $($child.FullName)"
+            continue
+        }
         if ($child.PSIsContainer) {
             $prune = Process-Directory -Dir $child
             if (-not $prune) {

@@ -17,6 +17,9 @@ function Test-ProtectedFilePath {
     Receives the path with an untrusted owner or unsafe permissions.
     .PARAMETER Directory
     Check an existing directory and its ancestors instead of a file.
+    .PARAMETER VerifiedPaths
+    Optional case-sensitive cache for one read-only pass on one computer.
+    Start empty and discard it after installing or replacing files.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -26,7 +29,8 @@ function Test-ProtectedFilePath {
         [string[]]$AdditionalTrustedSids = @(),
         [ref]$FailureReason,
         [ref]$AclFailurePath,
-        [switch]$Directory
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
     )
 
     $ErrorActionPreference = 'Stop'
@@ -61,14 +65,17 @@ function Test-ProtectedFilePath {
         }
 
         $root = [IO.Path]::GetPathRoot($Path)
-        $letter = $root.Substring(0,2)
-        $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
-        if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
-            throw "File must reside on a local fixed NTFS volume: $root"
-        }
+        # Never share results across different trust policies.
+        if ($AdditionalTrustedSids) { $VerifiedPaths = $null }
+        if ($null -eq $VerifiedPaths -or -not $VerifiedPaths.Contains("D|$root")) {
+            $letter = $root.Substring(0,2)
+            $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
+            if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
+                throw "File must reside on a local fixed NTFS volume: $root"
+            }
 
-        if (-not ('ProtectedFilePathNative' -as [type])) {
-            Add-Type -TypeDefinition @'
+            if (-not ('ProtectedFilePathNative' -as [type])) {
+                Add-Type -TypeDefinition @'
 using System;
 using System.Text;
 using System.ComponentModel;
@@ -84,19 +91,20 @@ public static class ProtectedFilePathNative {
     }
 }
 '@
-        }
+            }
 
-        $volumeId = $volumes[0].DeviceID
-        if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
-            throw "Cannot establish volume identity: $root"
-        }
+            $volumeId = $volumes[0].DeviceID
+            if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+                throw "Cannot establish volume identity: $root"
+            }
 
-        $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
-        $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
-        $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
+            $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
+            $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+            $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
 
-        if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
-            throw "Redirected or substituted drive letter: $letter"
+            if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
+                throw "Redirected or substituted drive letter: $letter"
+            }
         }
 
         [int]$readOnlyMask = [int]::MinValue -bor 0x201200A9
@@ -104,6 +112,9 @@ public static class ProtectedFilePathNative {
         $current = $root
         for ($i = 0; $i -le $parts.Count; $i++) {
             $isFile = -not $Directory -and $i -eq $parts.Count
+            if ($i -gt 0) { $current = [IO.Path]::Combine($current,$parts[$i-1]) }
+            $key = if ($isFile) { "F|$current" } else { "D|$current" }
+            if ($null -ne $VerifiedPaths -and $VerifiedPaths.Contains($key)) { continue }
             $attributes = [IO.File]::GetAttributes($current)
 
             if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
@@ -153,15 +164,30 @@ public static class ProtectedFilePathNative {
             }
 
             Write-Verbose "Protected: $current"
-            if ($i -lt $parts.Count) {
-                $current = [IO.Path]::Combine($current, $parts[$i])
-            }
+            if ($null -ne $VerifiedPaths) { [void]$VerifiedPaths.Add($key) }
         }
         return $true
     } catch {
         if ($FailureReason) { $FailureReason.Value = $_.Exception.Message }
         Write-Verbose "Protection check failed: $($_.Exception.Message)"
         return $false
+    }
+}
+
+function Assert-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Stops before using a file or directory with an unsafe path.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+        throw "Cannot use '$Path'. $reason"
     }
 }
 
@@ -172,14 +198,17 @@ function New-ProtectedDirectory {
     Checks existing directories without changing their permissions.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Path)
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
 
     $ErrorActionPreference = 'Stop'
     if ($Path -notmatch '^[A-Za-z]:\\') { throw "Expected an absolute local path: $Path" }
     $directory = [IO.DirectoryInfo]::new($Path)
     if (-not $directory.Exists) {
         if (-not $directory.Parent) { throw "Cannot create drive root '$Path'." }
-        New-ProtectedDirectory -Path $directory.Parent.FullName
+        New-ProtectedDirectory -Path $directory.Parent.FullName -VerifiedPaths $VerifiedPaths
 
         # Set the protected DACL at creation, before writing anything inside.
         $acl = [Security.AccessControl.DirectorySecurity]::new()
@@ -192,8 +221,39 @@ function New-ProtectedDirectory {
     }
 
     $reason = $null
-    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -FailureReason ([ref]$reason))) {
+    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
         throw "Cannot use directory '$Path'. $reason"
+    }
+}
+
+function Save-VerifiedScriptDownload {
+    <#
+    .SYNOPSIS
+    Checks a staged GitHub Pages download against the same file on the
+    repository's master branch over HTTPS. Both sources must agree.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $ErrorActionPreference = 'Stop'
+    $name = [IO.Path]::GetFileName($Path)
+    if ($name -notmatch '^[a-z0-9._-]+\.ps1$') { throw "Invalid script name: $name" }
+    Assert-ProtectedFilePath -Path ([IO.Path]::GetDirectoryName($Path)) -Directory
+    if (Test-Path -LiteralPath $Path) { throw "Expected a new staging file: $Path" }
+    $download = "$Path.$([guid]::NewGuid()).download"
+    $reference = "$download.check"
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "https://ndemou.github.io/scripts/$name" -OutFile $download -MaximumRedirection 0
+        Assert-ProtectedFilePath $download
+        Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/ndemou/scripts/master/$name" -OutFile $reference -MaximumRedirection 0
+        if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne
+            (Get-FileHash -LiteralPath $reference -Algorithm SHA256).Hash) {
+            throw "Published file differs from the repository. Refusing to install $name."
+        }
+        [IO.File]::Move($download, $Path)
+    } finally {
+        [IO.File]::Delete($download)
+        [IO.File]::Delete($reference)
     }
 }
 #endregion Generated functions

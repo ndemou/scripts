@@ -147,6 +147,9 @@ function Test-ProtectedFilePath {
     Receives the path with an untrusted owner or unsafe permissions.
     .PARAMETER Directory
     Check an existing directory and its ancestors instead of a file.
+    .PARAMETER VerifiedPaths
+    Optional case-sensitive cache for one read-only pass on one computer.
+    Start empty and discard it after installing or replacing files.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -156,7 +159,8 @@ function Test-ProtectedFilePath {
         [string[]]$AdditionalTrustedSids = @(),
         [ref]$FailureReason,
         [ref]$AclFailurePath,
-        [switch]$Directory
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
     )
 
     $ErrorActionPreference = 'Stop'
@@ -191,14 +195,17 @@ function Test-ProtectedFilePath {
         }
 
         $root = [IO.Path]::GetPathRoot($Path)
-        $letter = $root.Substring(0,2)
-        $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
-        if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
-            throw "File must reside on a local fixed NTFS volume: $root"
-        }
+        # Never share results across different trust policies.
+        if ($AdditionalTrustedSids) { $VerifiedPaths = $null }
+        if ($null -eq $VerifiedPaths -or -not $VerifiedPaths.Contains("D|$root")) {
+            $letter = $root.Substring(0,2)
+            $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
+            if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
+                throw "File must reside on a local fixed NTFS volume: $root"
+            }
 
-        if (-not ('ProtectedFilePathNative' -as [type])) {
-            Add-Type -TypeDefinition @'
+            if (-not ('ProtectedFilePathNative' -as [type])) {
+                Add-Type -TypeDefinition @'
 using System;
 using System.Text;
 using System.ComponentModel;
@@ -214,19 +221,20 @@ public static class ProtectedFilePathNative {
     }
 }
 '@
-        }
+            }
 
-        $volumeId = $volumes[0].DeviceID
-        if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
-            throw "Cannot establish volume identity: $root"
-        }
+            $volumeId = $volumes[0].DeviceID
+            if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+                throw "Cannot establish volume identity: $root"
+            }
 
-        $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
-        $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
-        $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
+            $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
+            $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+            $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
 
-        if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
-            throw "Redirected or substituted drive letter: $letter"
+            if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
+                throw "Redirected or substituted drive letter: $letter"
+            }
         }
 
         [int]$readOnlyMask = [int]::MinValue -bor 0x201200A9
@@ -234,6 +242,9 @@ public static class ProtectedFilePathNative {
         $current = $root
         for ($i = 0; $i -le $parts.Count; $i++) {
             $isFile = -not $Directory -and $i -eq $parts.Count
+            if ($i -gt 0) { $current = [IO.Path]::Combine($current,$parts[$i-1]) }
+            $key = if ($isFile) { "F|$current" } else { "D|$current" }
+            if ($null -ne $VerifiedPaths -and $VerifiedPaths.Contains($key)) { continue }
             $attributes = [IO.File]::GetAttributes($current)
 
             if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
@@ -283,15 +294,30 @@ public static class ProtectedFilePathNative {
             }
 
             Write-Verbose "Protected: $current"
-            if ($i -lt $parts.Count) {
-                $current = [IO.Path]::Combine($current, $parts[$i])
-            }
+            if ($null -ne $VerifiedPaths) { [void]$VerifiedPaths.Add($key) }
         }
         return $true
     } catch {
         if ($FailureReason) { $FailureReason.Value = $_.Exception.Message }
         Write-Verbose "Protection check failed: $($_.Exception.Message)"
         return $false
+    }
+}
+
+function Assert-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Stops before using a file or directory with an unsafe path.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+        throw "Cannot use '$Path'. $reason"
     }
 }
 
@@ -302,14 +328,17 @@ function New-ProtectedDirectory {
     Checks existing directories without changing their permissions.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Path)
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
 
     $ErrorActionPreference = 'Stop'
     if ($Path -notmatch '^[A-Za-z]:\\') { throw "Expected an absolute local path: $Path" }
     $directory = [IO.DirectoryInfo]::new($Path)
     if (-not $directory.Exists) {
         if (-not $directory.Parent) { throw "Cannot create drive root '$Path'." }
-        New-ProtectedDirectory -Path $directory.Parent.FullName
+        New-ProtectedDirectory -Path $directory.Parent.FullName -VerifiedPaths $VerifiedPaths
 
         # Set the protected DACL at creation, before writing anything inside.
         $acl = [Security.AccessControl.DirectorySecurity]::new()
@@ -322,7 +351,7 @@ function New-ProtectedDirectory {
     }
 
     $reason = $null
-    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -FailureReason ([ref]$reason))) {
+    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
         throw "Cannot use directory '$Path'. $reason"
     }
 }
@@ -603,6 +632,17 @@ boundaries).
 
   $task
 }
+
+function Get-PathProtectionSource {
+    param([switch]$Health)
+    # Transfer the already loaded checks to a worker or remote runspace.
+    $names = 'Test-ProtectedFilePath','Assert-ProtectedFilePath','New-ProtectedDirectory'
+    if ($Health) { $names += 'Test-PrivilegedProcess','Assert-HealthScriptPath' }
+    $definitions = foreach ($name in $names) {
+        (Get-Command -CommandType Function -Name $name -ErrorAction Stop).ScriptBlock.Ast.Extent.Text
+    }
+    return ($definitions -join [Environment]::NewLine)
+}
 #endregion Generated functions
 
 function Invoke-DetachedScriptLocally {
@@ -626,7 +666,7 @@ Optional arguments to pass to the script.
 
 .PARAMETER LogPath
 Optional path for redirected script output. If omitted, a log file is created
-under the TEMP directory of the caller.
+under Program Files\TempForDetachedScripts\Logs.
 
 .EXAMPLE
 Invoke-DetachedScriptLocally -ScriptPath 'C:\Scripts\Foo.ps1'
@@ -637,7 +677,7 @@ Invoke-DetachedScriptLocally -ScriptPath 'C:\Scripts\Foo.ps1' -ArgumentList 'ser
 Runs the script as SYSTEM and passes two arguments.
 
 .EXAMPLE
-Invoke-DetachedScriptLocally -ScriptPath 'C:\Scripts\Foo.ps1' -LogPath 'C:\Temp\Foo.log' -Verbose
+Invoke-DetachedScriptLocally -ScriptPath 'C:\Scripts\Foo.ps1' -LogPath 'C:\IT\log\Foo.log' -Verbose
 
 Runs the script as SYSTEM and writes verbose messages about cleanup of old idle
 tasks.
@@ -667,13 +707,17 @@ tasks.
 
     if ([string]::IsNullOrWhiteSpace($LogPath)) {
         $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $LogPath = Join-Path $env:TEMP "$scriptBaseName-$stamp-$randomHex.log"
+        $logs = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TempForDetachedScripts\Logs'
+        $LogPath = Join-Path $logs "$scriptBaseName-$stamp-$randomHex.log"
     }
 
-    $exe = 'powershell.exe'
+    New-ProtectedDirectory -Path ([IO.Path]::GetDirectoryName($LogPath))
+    if (Test-Path -LiteralPath $LogPath) { Assert-ProtectedFilePath $LogPath }
+    $exe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
     if ($UsePowerShell7) {
-        $exe = 'pwsh.exe'
+        $exe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell\7\pwsh.exe'
     }
+    Assert-ProtectedFilePath $exe
 
     $quotedScript = '"' + $resolvedScript.Replace('"', '\"') + '"'
     $quotedLog = '"' + $LogPath.Replace('"', '\"') + '"'
@@ -773,8 +817,7 @@ Path to a .ps1 script.
 For local execution, it is written to:
 %ProgramFiles%\TempForDetachedScripts\Scripts
 
-For remote execution, it is written locally first, copied to the remote TEMP
-directory (old generated remote temp scripts are cleaned up).
+For remote execution, it is written directly into the protected script folder on the target.
 
 .PARAMETER LogFile
 Optional log file path. For local execution, if omitted, a log file is created
@@ -852,7 +895,7 @@ ComputerName, ProcessId, ReturnValue, Status, and ExecutionPath.
             New-ProtectedDirectory -Path $scriptTempDir
             $cutoffTime = (Get-Date).AddHours(-24)
             Get-ChildItem -LiteralPath $scriptTempDir -Filter "$tempFilePrefix*.ps1" -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.LastWriteTime -lt $cutoffTime } |
+                Where-Object { $_.LastWriteTime -lt $cutoffTime -and -not $_.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) } |
                 Remove-Item -Force -ErrorAction SilentlyContinue
 
             $uniqueId = [guid]::NewGuid().ToString('N')
@@ -866,16 +909,7 @@ ComputerName, ProcessId, ReturnValue, Status, and ExecutionPath.
             $localScriptPath = (Resolve-Path -LiteralPath $Script -ErrorAction Stop).ProviderPath
         }
 
-        if ([string]::IsNullOrWhiteSpace($LogFile)) {
-            $logDir = Join-Path $baseDir 'Logs'
-            New-ProtectedDirectory -Path $logDir
-            $scriptBaseName = [IO.Path]::GetFileNameWithoutExtension($localScriptPath)
-            $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-            $randomHex = [guid]::NewGuid().ToString('N').Substring(0, 8)
-            $LogFile = Join-Path $logDir "$scriptBaseName-$stamp-$randomHex.log"
-        }
-
-        $taskResult = Invoke-DetachedScriptLocally -ScriptPath $localScriptPath -LogPath $LogFile 
+        $taskResult = Invoke-DetachedScriptLocally -ScriptPath $localScriptPath -LogPath $LogFile
 
         [pscustomobject]@{
             ComputerName  = $env:COMPUTERNAME
@@ -894,81 +928,56 @@ ComputerName, ProcessId, ReturnValue, Status, and ExecutionPath.
         return
     }
 
-    $localTempFileToCleanup = $null
-
-    if ($PSCmdlet.ParameterSetName -eq 'ScriptBlock') {
-        $uniqueId = [guid]::NewGuid().ToString('N')
-        $tempFileName = "$tempFilePrefix$uniqueId.ps1"
-
-        $localScriptPath = Join-Path $env:TEMP $tempFileName
-        $localTempFileToCleanup = $localScriptPath
-
-        Write-Verbose "Writing ScriptBlock to local temp file: $localScriptPath"
-        $ScriptBlock.ToString() | Out-File -FilePath $localScriptPath -Encoding UTF8 -Force
-    }
-    else {
+    $checks = Get-PathProtectionSource
+    $generated = $PSCmdlet.ParameterSetName -eq 'ScriptBlock'
+    $sourceText = $null
+    $localScriptPath = $null
+    if ($generated) {
+        $sourceText = $ScriptBlock.ToString()
+    } else {
         $localScriptPath = (Resolve-Path -LiteralPath $Script -ErrorAction Stop).ProviderPath
+        Assert-ProtectedFilePath $localScriptPath
     }
 
-    $psSession = $null
-
+    $psSession = New-PSSession -ComputerName $Computer -ErrorAction Stop
     try {
-        Write-Verbose "Establishing PSSession to $Computer for cleanup and file transfer."
-        $psSession = New-PSSession -ComputerName $Computer -ErrorAction Stop
-
-        Write-Verbose "Running cleanup job for old temporary script files on $Computer."
-
-        Invoke-Command -Session $psSession -ScriptBlock {
-            $prefix = $using:tempFilePrefix
-            $targetDir = $env:TEMP
-            $cutoffTime = (Get-Date).AddHours(-24)
-
-            Get-ChildItem -Path $targetDir -Filter "$prefix*.ps1" -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.LastWriteTime -lt $cutoffTime } |
-                Remove-Item -Force -ErrorAction SilentlyContinue
-        }
-
-        if ($PSCmdlet.ParameterSetName -eq 'ScriptBlock') {
-            $remoteTempDir = Invoke-Command -Session $psSession -ScriptBlock { $env:TEMP }
-            $remoteScriptPath = Join-Path $remoteTempDir $tempFileName
-        }
-        else {
-            $remoteScriptPath = $localScriptPath
-        }
-
-        $fileExists = Invoke-Command -Session $psSession -ScriptBlock {
-            Test-Path -LiteralPath $using:remoteScriptPath
-        }
-
-        if (-not $fileExists) {
-            Write-Verbose "Script not found on target. Copying to $remoteScriptPath."
-
-            $remoteDir = Split-Path -Path $remoteScriptPath -Parent
-
-            Invoke-Command -Session $psSession -ScriptBlock {
-                if (-not (Test-Path -LiteralPath $using:remoteDir)) {
-                    New-Item -ItemType Directory -Path $using:remoteDir -Force | Out-Null
-                }
+        $remoteScriptPath = Invoke-Command -Session $psSession -ErrorAction Stop -ScriptBlock {
+            . ([scriptblock]::Create($using:checks))
+            $path = $using:localScriptPath
+            if ($using:generated) {
+                $dir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TempForDetachedScripts\Scripts'
+                New-ProtectedDirectory $dir
+                $prefix = $using:tempFilePrefix
+                $cutoff = (Get-Date).AddHours(-24)
+                Get-ChildItem -LiteralPath $dir -Filter "$prefix*.ps1" -File |
+                    Where-Object { $_.LastWriteTime -lt $cutoff -and -not $_.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) } |
+                    Remove-Item -Force -ErrorAction SilentlyContinue
+                $path = Join-Path $dir ($prefix + [guid]::NewGuid().ToString('N') + '.ps1')
+                $using:sourceText | Out-File -LiteralPath $path -Encoding UTF8 -NoClobber -ErrorAction Stop
+            } else {
+                New-ProtectedDirectory ([IO.Path]::GetDirectoryName($path))
             }
-
-            Copy-Item -Path $localScriptPath -Destination $remoteScriptPath -ToSession $psSession -ErrorAction Stop
+            $log = $using:LogFile
+            if ($log) {
+                New-ProtectedDirectory ([IO.Path]::GetDirectoryName($log))
+                if (Test-Path -LiteralPath $log) { Assert-ProtectedFilePath $log }
+            }
+            return $path
         }
-        else {
-            Write-Verbose "Script already exists on remote machine."
+        if (-not $generated) {
+            $exists = Invoke-Command -Session $psSession -ErrorAction Stop -ScriptBlock {
+                Test-Path -LiteralPath $using:remoteScriptPath
+            }
+            if (-not $exists) {
+                Copy-Item -LiteralPath $localScriptPath -Destination $remoteScriptPath -ToSession $psSession -ErrorAction Stop
+            }
         }
-    }
-    catch {
-        throw "Failed during remote file operations (cleanup/copy) on $($Computer): $_"
-    }
-    finally {
-        if ($null -ne $psSession) {
-            Remove-PSSession $psSession -ErrorAction SilentlyContinue
+        Invoke-Command -Session $psSession -ErrorAction Stop -ScriptBlock {
+            . ([scriptblock]::Create($using:checks))
+            Assert-ProtectedFilePath $using:remoteScriptPath
         }
-
-        if ($localTempFileToCleanup -and (Test-Path -LiteralPath $localTempFileToCleanup)) {
-            Write-Verbose "Cleaning up local temporary file: $localTempFileToCleanup"
-            Remove-Item -LiteralPath $localTempFileToCleanup -Force -ErrorAction SilentlyContinue
-        }
+    } finally {
+        Remove-PSSession $psSession -ErrorAction SilentlyContinue
     }
 
     $cimSession = $null

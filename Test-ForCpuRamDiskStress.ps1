@@ -20,15 +20,21 @@ In log analysis mode these arguments may be used.
     -LogsToIgnoreRegex
 
 .EXAMPLE
-Download & Setup to always run on startup
+Setup to always run on startup. Run as administrator with trusted copies of
+helpers-files.ps1 and helpers-processes.ps1 installed in a protected folder.
 ```
-$dir="C:\IT\bin";$f="Test-ForCpuRamDiskStress.ps1"
-if (-not (test-path $dir\$f)) {
-  "Downloading"; mkdir $dir -force >$null;iwr -useb https://ndemou.github.io/scripts/$f -out $dir\$f
+. 'C:\Program Files\AdminTools\helpers-files.ps1'
+$helper = 'C:\Program Files\AdminTools\helpers-processes.ps1'
+Assert-ProtectedFilePath $helper
+. $helper
+New-ProtectedDirectory 'C:\IT\bin'
+New-ProtectedDirectory 'C:\IT\log'
+$scriptFile = 'C:\IT\bin\Test-ForCpuRamDiskStress.ps1'
+if (-not (Test-Path -LiteralPath $scriptFile)) {
+  Save-VerifiedScriptDownload -Path $scriptFile
 }
+Assert-ProtectedFilePath $scriptFile
 if (-not (Get-ScheduledTask -TaskPath '\enLogic\' -TaskName 'Execute Test-ForCpuRamDiskStress.ps1' -ErrorAction SilentlyContinue)) {
-  $dir="C:\IT\bin";$f="helpers-processes.ps1";mkdir $dir -force >$null;iwr -useb https://ndemou.github.io/scripts/$f -out $dir\$f
-  . $dir\$f
   "Setting up scheduled task on startup"
   New-ScheduledTaskForPSScript -ScriptPath 'C:\IT\bin\Test-ForCpuRamDiskStress.ps1' `
     -ScheduleType Startup -TaskPath '\enLogic\' `

@@ -30,10 +30,17 @@ try {
   foreach ($name in 'Sync-EmbeddedFunctions.ps1', 'common-functions.ps1') {
     Copy-Item -LiteralPath (Join-Path $root "release\$name") -Destination $release
   }
-  foreach ($name in 'helpers-files.ps1', 'helpers-processes.ps1', 'WindowsUpdatesHelper.ps1', 'Update-GetHealthCode.ps1') {
+  foreach ($name in 'helpers-files.ps1', 'helpers-processes.ps1', 'WindowsUpdatesHelper.ps1', 'Update-GetHealthCode.ps1',
+      'Start-Copy4Toula.ps1', 'Install-PrepLapCode.ps1', 'prepare-laptop-public-code.ps1', 'update-all-github-ndemou-scripts.ps1') {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $scripts
   }
   Copy-Item -LiteralPath $mirror -Destination $original
+  foreach ($name in 'Get-ComputerHealth.ps1', 'Invoke-GetComputerHealth.ps1') {
+    $target = Join-Path $health $name
+    [IO.File]::WriteAllText($target, "#region Generated from scripts/release/common-functions.ps1 - do not edit`n#endregion Generated functions`n")
+  }
+  Assert-SyncFails 'Get-ComputerHealth.ps1' -UpdaterOnly
+  & $sync -Update
   & $sync -Check
 
   # A local edit must never flow back into the authoritative file.

@@ -12,7 +12,6 @@ Identical files are left unchanged.
 #
 $DESTINATION_DIR    = 'C:\it\bin'
 $BACKUPS_DIR = 'C:\it\temp'
-$DOWNLOAD_URI   = 'https://ndemou.github.io/scripts'
 #
 #  END OF CONFIG
 #
@@ -22,33 +21,261 @@ $DOWNLOAD_URI   = 'https://ndemou.github.io/scripts'
 #
 #  HELPER FUNCTIONS START
 #
-function New-EmptyTempDirectory {
-<#
-.SYNOPSIS
-Creates a directory at "$env:TEMP\<Name>" and returns its full path.
-.OUTPUTS
-System.String, The full path of the created directory under $env:TEMP.
-#>
-    [CmdletBinding()]param([string]$Name)
-    $tmpRoot = Join-Path $env:TEMP $Name
-    # If $tmpRoot already exists
-    if (Test-Path -Path $tmpRoot) {
-        # If it's a folder: Clear it out
-        if (Test-Path -Path $tmpRoot -PathType Container) {
-            Get-ChildItem -Path $tmpRoot -Recurse | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-        } 
-        # If it's a file: Find a unique 6-digit alternative name
-        else {
-            while (Test-Path -Path $tmpRoot) {
-                $suffix = Get-Random -Minimum 100000 -Maximum 1000000
-                $tmpRoot = Join-Path $env:TEMP "$Name-$suffix"
+#region Generated from scripts/release/common-functions.ps1 - do not edit
+function Test-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Checks that a local NTFS file and its ancestors are protected from untrusted changes.
+    .PARAMETER Path
+    Absolute drive path to an existing file of any type.
+    .PARAMETER AdditionalTrustedSids
+    Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.
+    .PARAMETER FailureReason
+    Receives the reason for rejection.
+    .PARAMETER AclFailurePath
+    Receives the path with an untrusted owner or unsafe permissions.
+    .PARAMETER Directory
+    Check an existing directory and its ancestors instead of a file.
+    .PARAMETER VerifiedPaths
+    Optional case-sensitive cache for one read-only pass on one computer.
+    Start empty and discard it after installing or replacing files.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory=$true)]
+        [AllowEmptyString()][AllowNull()][string]$Path,
+        [string[]]$AdditionalTrustedSids = @(),
+        [ref]$FailureReason,
+        [ref]$AclFailurePath,
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($FailureReason) { $FailureReason.Value = $null }
+    if ($AclFailurePath) { $AclFailurePath.Value = $null }
+    try {
+        $trustedSids = @(
+            'S-1-5-18'       # SYSTEM
+            'S-1-5-32-544'   # Administrators
+            'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
+        )
+        foreach ($sid in $AdditionalTrustedSids) {
+            $trustedSids += [Security.Principal.SecurityIdentifier]::new($sid).Value
+        }
+
+        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+            throw 'Use 64-bit PowerShell to avoid filesystem redirection.'
+        }
+
+        if ($Path -notmatch '^[A-Za-z]:\\' -or
+            $Path.Substring(3) -match '[:/"<>|?*%\x00-\x1f]' -or
+            [IO.Path]::GetFullPath($Path) -ne $Path) {
+            throw "Invalid or unsupported file path: $Path"
+        }
+
+        $parts = @()
+        if ($Path.Length -gt 3) { $parts = $Path.Substring(3).Split([char]'\') }
+        foreach ($part in $parts) {
+            if (-not $part -or $part -match '[. ]$') {
+                throw "Noncanonical file path: $Path"
             }
         }
+
+        $root = [IO.Path]::GetPathRoot($Path)
+        # Never share results across different trust policies.
+        if ($AdditionalTrustedSids) { $VerifiedPaths = $null }
+        if ($null -eq $VerifiedPaths -or -not $VerifiedPaths.Contains("D|$root")) {
+            $letter = $root.Substring(0,2)
+            $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
+            if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
+                throw "File must reside on a local fixed NTFS volume: $root"
+            }
+
+            if (-not ('ProtectedFilePathNative' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class ProtectedFilePathNative {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
+    private static extern uint QueryDosDeviceW(string name, StringBuilder target, int capacity);
+    public static string GetTarget(string name) {
+        var buffer = new StringBuilder(32768);
+        if (QueryDosDeviceW(name, buffer, buffer.Capacity) == 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return buffer.ToString().Split('\0')[0];
     }
-    # Create the directory
-    $null = New-Item -ItemType Directory -Path $tmpRoot -Force
-    return $tmpRoot
 }
+'@
+            }
+
+            $volumeId = $volumes[0].DeviceID
+            if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+                throw "Cannot establish volume identity: $root"
+            }
+
+            $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
+            $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+            $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
+
+            if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
+                throw "Redirected or substituted drive letter: $letter"
+            }
+        }
+
+        [int]$readOnlyMask = [int]::MinValue -bor 0x201200A9
+
+        $current = $root
+        for ($i = 0; $i -le $parts.Count; $i++) {
+            $isFile = -not $Directory -and $i -eq $parts.Count
+            if ($i -gt 0) { $current = [IO.Path]::Combine($current,$parts[$i-1]) }
+            $key = if ($isFile) { "F|$current" } else { "D|$current" }
+            if ($null -ne $VerifiedPaths -and $VerifiedPaths.Contains($key)) { continue }
+            $attributes = [IO.File]::GetAttributes($current)
+
+            if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+                throw "Unsafe reparse point: $current"
+            }
+            if ($isFile -eq $attributes.HasFlag([IO.FileAttributes]::Directory)) {
+                throw "Unexpected filesystem object type: $current"
+            }
+
+            # Use the filesystem provider on both Windows PowerShell and PowerShell 7.
+            $acl = Get-Acl -LiteralPath ("Microsoft.PowerShell.Core\FileSystem::" + $current)
+            $sd = [Security.AccessControl.RawSecurityDescriptor]::new(
+                $acl.GetSecurityDescriptorBinaryForm(), 0
+            )
+
+            if ($null -eq $sd.Owner -or $sd.Owner.Value -notin $trustedSids) {
+                if ($AclFailurePath) { $AclFailurePath.Value = $current }
+                throw "Untrusted owner: '$current' (SID: $($sd.Owner.Value))"
+            }
+            if ($null -eq $sd.DiscretionaryAcl -or
+                -not $sd.ControlFlags.HasFlag([Security.AccessControl.ControlFlags]::DiscretionaryAclPresent)) {
+                throw "Missing or NULL DACL: $current"
+            }
+
+            $allowedMask = $readOnlyMask
+            if ($current -eq $root) { $allowedMask = $allowedMask -bor 0x4 }
+
+            foreach ($ace in $sd.DiscretionaryAcl) {
+                if ($ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly)) { continue }
+                if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback) {
+                    throw "Unsupported ACL entry in '$current': $($ace.AceType)"
+                }
+                if ($ace.AceQualifier -eq 'AccessDenied') { continue }
+                if ($ace.AceQualifier -ne 'AccessAllowed') {
+                    throw "Unexpected ACL entry in '$current': $($ace.AceType)"
+                }
+
+                $sid = $ace.SecurityIdentifier.Value
+                if ($sid -in $trustedSids) { continue }
+
+                $unsafeRights = $ace.AccessMask -band (-bnot $allowedMask)
+                if ($unsafeRights) {
+                    if ($AclFailurePath) { $AclFailurePath.Value = $current }
+                    $rights = [Security.AccessControl.FileSystemRights]$unsafeRights
+                    throw "Unsafe permissions on '$current': SID=$sid, Rights=$rights"
+                }
+            }
+
+            Write-Verbose "Protected: $current"
+            if ($null -ne $VerifiedPaths) { [void]$VerifiedPaths.Add($key) }
+        }
+        return $true
+    } catch {
+        if ($FailureReason) { $FailureReason.Value = $_.Exception.Message }
+        Write-Verbose "Protection check failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Assert-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Stops before using a file or directory with an unsafe path.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+        throw "Cannot use '$Path'. $reason"
+    }
+}
+
+function New-ProtectedDirectory {
+    <#
+    .SYNOPSIS
+    Creates missing directories with administrator and SYSTEM access only.
+    Checks existing directories without changing their permissions.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($Path -notmatch '^[A-Za-z]:\\') { throw "Expected an absolute local path: $Path" }
+    $directory = [IO.DirectoryInfo]::new($Path)
+    if (-not $directory.Exists) {
+        if (-not $directory.Parent) { throw "Cannot create drive root '$Path'." }
+        New-ProtectedDirectory -Path $directory.Parent.FullName -VerifiedPaths $VerifiedPaths
+
+        # Set the protected DACL at creation, before writing anything inside.
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            [IO.FileSystemAclExtensions]::Create($directory, $acl)
+        } else {
+            $directory.Create($acl)
+        }
+    }
+
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+        throw "Cannot use directory '$Path'. $reason"
+    }
+}
+
+function Save-VerifiedScriptDownload {
+    <#
+    .SYNOPSIS
+    Checks a staged GitHub Pages download against the same file on the
+    repository's master branch over HTTPS. Both sources must agree.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $ErrorActionPreference = 'Stop'
+    $name = [IO.Path]::GetFileName($Path)
+    if ($name -notmatch '^[a-z0-9._-]+\.ps1$') { throw "Invalid script name: $name" }
+    Assert-ProtectedFilePath -Path ([IO.Path]::GetDirectoryName($Path)) -Directory
+    if (Test-Path -LiteralPath $Path) { throw "Expected a new staging file: $Path" }
+    $download = "$Path.$([guid]::NewGuid()).download"
+    $reference = "$download.check"
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "https://ndemou.github.io/scripts/$name" -OutFile $download -MaximumRedirection 0
+        Assert-ProtectedFilePath $download
+        Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/ndemou/scripts/master/$name" -OutFile $reference -MaximumRedirection 0
+        if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne
+            (Get-FileHash -LiteralPath $reference -Algorithm SHA256).Hash) {
+            throw "Published file differs from the repository. Refusing to install $name."
+        }
+        [IO.File]::Move($download, $Path)
+    } finally {
+        [IO.File]::Delete($download)
+        [IO.File]::Delete($reference)
+    }
+}
+#endregion Generated functions
 
 function Sync-FileFromWeb {
 <#
@@ -79,32 +306,31 @@ $false - No change occurred or the operation failed.
   [CmdletBinding()]
   param (
     [Parameter(Mandatory=$true)][string]$FileName,
-    [Parameter(Mandatory=$true)][string]$BaseUri,
     [Parameter(Mandatory=$true)][string]$TempPath, # This is the Directory
     [Parameter(Mandatory=$true)][string]$DestinationPath,
     [Parameter(Mandatory=$true)][string]$BackupPath
   )
 
-  $srcUrl = "$BaseUri/$FileName"
-  $DownloadPath = Join-Path $TempPath $FileName 
+  $DownloadPath = Join-Path $TempPath $FileName
   $finalPath    = Join-Path $DestinationPath $FileName
   $updated      = $false
 
   try {
-    Invoke-WebRequest -Uri $srcUrl -OutFile $DownloadPath -UseBasicParsing -ErrorAction Stop
+    if (Test-Path -LiteralPath $finalPath) { Assert-ProtectedFilePath $finalPath }
+    Save-VerifiedScriptDownload -Path $DownloadPath
 
-    $newHash = (Get-FileHash -Path $DownloadPath -Algorithm SHA256).Hash
+    $newHash = (Get-FileHash -LiteralPath $DownloadPath -Algorithm SHA256 -ErrorAction Stop).Hash
     $existingHash = $null
 
-    if (Test-Path $finalPath) {
-      try { $existingHash = (Get-FileHash -Path $finalPath -Algorithm SHA256).Hash } catch { $existingHash = $null }
+    if (Test-Path -LiteralPath $finalPath) {
+      $existingHash = (Get-FileHash -LiteralPath $finalPath -Algorithm SHA256 -ErrorAction Stop).Hash
     }
 
     $isDifferent = $true
     if ($existingHash -ne $null -and $existingHash -eq $newHash) { $isDifferent = $false }
 
     if ($isDifferent) {
-      if (Test-Path $finalPath) {
+      if (Test-Path -LiteralPath $finalPath) {
         $leaf    = Split-Path $finalPath -Leaf
         $dateStr = (Get-Date -Format 'yyyyMMdd.hhmmss')
         $first8  = if ($existingHash) { $existingHash.Substring(0,8) } else { 'NOHASH' }
@@ -112,12 +338,13 @@ $false - No change occurred or the operation failed.
 
         $stageDir = Join-Path $TempPath ("_bak_{0}_{1}" -f ($leaf -replace '[^\w\.-]','_'), $first8)
         
-        if (-not (Test-Path $stageDir)) { $null = New-Item -ItemType Directory -Path $stageDir }
+        New-ProtectedDirectory $stageDir
         $stageFile = Join-Path $stageDir $leaf
 
         try {
-          Copy-Item -LiteralPath $finalPath -Destination $stageFile -Force
-          Compress-Archive -Path $stageFile -DestinationPath $perFileZip -Force
+          Copy-Item -LiteralPath $finalPath -Destination $stageFile -ErrorAction Stop
+          if (Test-Path -LiteralPath $perFileZip) { Assert-ProtectedFilePath $perFileZip }
+          Compress-Archive -LiteralPath $stageFile -DestinationPath $perFileZip -Force -ErrorAction Stop
           Write-Host -ForegroundColor DarkGray ("Per-file backup created: {0}" -f $perFileZip)
         } catch {
           Write-Warning ("Failed to create per-file backup for {0}: {1}" -f $leaf, $_.Exception.Message)
@@ -125,7 +352,8 @@ $false - No change occurred or the operation failed.
       }
 
       try {
-        Move-Item -LiteralPath $DownloadPath -Destination $finalPath -Force
+        Move-Item -LiteralPath $DownloadPath -Destination $finalPath -Force -ErrorAction Stop
+        Assert-ProtectedFilePath $finalPath
         Write-Host -ForegroundColor White ("Updated {0}" -f $finalPath)
         $updated = $true
       } catch {
@@ -144,7 +372,7 @@ $false - No change occurred or the operation failed.
       if ($statusCode -eq 404) {
         Write-Host -ForegroundColor DarkGray ("Script not on the Web, skipping: {0}" -f $FileName)
       } else {
-        Write-Warning ("Failed to download {0}: {1}" -f $srcUrl, $_.Exception.Message)
+        Write-Warning ("Skipped {0}: {1}" -f $FileName, $_.Exception.Message)
       }
     
       try { if (Test-Path $DownloadPath) { Remove-Item -LiteralPath $DownloadPath -Force } } catch {}
@@ -164,14 +392,14 @@ $false - No change occurred or the operation failed.
 #
 
 
-# Download/update scripts
-# Write-Host -for DarkGray "Checking for code updates (I will backup & then overwrite local code if updates are found)"
-$tmpRoot = New-EmptyTempDirectory -Name "update-all-scripts"
-foreach ($file in (ls $DESTINATION_DIR\*.ps1).name) {
-    # Write-Host -for DarkGray "Checking $file"
-    $updated = Sync-FileFromWeb -FileName  $file `
-                -BaseUri   $DOWNLOAD_URI `
-                -TempPath   $tmpRoot `
-                -DestinationPath   $DESTINATION_DIR `
-                -BackupPath $BACKUPS_DIR
+New-ProtectedDirectory $DESTINATION_DIR
+New-ProtectedDirectory $BACKUPS_DIR
+$tmpRoot = Join-Path $BACKUPS_DIR ('update-' + [guid]::NewGuid())
+New-ProtectedDirectory $tmpRoot
+try {
+    foreach ($file in Get-ChildItem -LiteralPath $DESTINATION_DIR -Filter '*.ps1' -File -Force) {
+        $null = Sync-FileFromWeb -FileName $file.Name -TempPath $tmpRoot -DestinationPath $DESTINATION_DIR -BackupPath $BACKUPS_DIR
+    }
+} finally {
+    Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction Stop
 }

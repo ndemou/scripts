@@ -14,6 +14,231 @@ Only relevant to mazars (Install/Update mazars-prepare-laptop-code)
 #==========================================================================
 
 
+#region Generated from scripts/release/common-functions.ps1 - do not edit
+function Test-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Checks that a local NTFS file and its ancestors are protected from untrusted changes.
+    .PARAMETER Path
+    Absolute drive path to an existing file of any type.
+    .PARAMETER AdditionalTrustedSids
+    Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.
+    .PARAMETER FailureReason
+    Receives the reason for rejection.
+    .PARAMETER AclFailurePath
+    Receives the path with an untrusted owner or unsafe permissions.
+    .PARAMETER Directory
+    Check an existing directory and its ancestors instead of a file.
+    .PARAMETER VerifiedPaths
+    Optional case-sensitive cache for one read-only pass on one computer.
+    Start empty and discard it after installing or replacing files.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory=$true)]
+        [AllowEmptyString()][AllowNull()][string]$Path,
+        [string[]]$AdditionalTrustedSids = @(),
+        [ref]$FailureReason,
+        [ref]$AclFailurePath,
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($FailureReason) { $FailureReason.Value = $null }
+    if ($AclFailurePath) { $AclFailurePath.Value = $null }
+    try {
+        $trustedSids = @(
+            'S-1-5-18'       # SYSTEM
+            'S-1-5-32-544'   # Administrators
+            'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
+        )
+        foreach ($sid in $AdditionalTrustedSids) {
+            $trustedSids += [Security.Principal.SecurityIdentifier]::new($sid).Value
+        }
+
+        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+            throw 'Use 64-bit PowerShell to avoid filesystem redirection.'
+        }
+
+        if ($Path -notmatch '^[A-Za-z]:\\' -or
+            $Path.Substring(3) -match '[:/"<>|?*%\x00-\x1f]' -or
+            [IO.Path]::GetFullPath($Path) -ne $Path) {
+            throw "Invalid or unsupported file path: $Path"
+        }
+
+        $parts = @()
+        if ($Path.Length -gt 3) { $parts = $Path.Substring(3).Split([char]'\') }
+        foreach ($part in $parts) {
+            if (-not $part -or $part -match '[. ]$') {
+                throw "Noncanonical file path: $Path"
+            }
+        }
+
+        $root = [IO.Path]::GetPathRoot($Path)
+        # Never share results across different trust policies.
+        if ($AdditionalTrustedSids) { $VerifiedPaths = $null }
+        if ($null -eq $VerifiedPaths -or -not $VerifiedPaths.Contains("D|$root")) {
+            $letter = $root.Substring(0,2)
+            $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
+            if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
+                throw "File must reside on a local fixed NTFS volume: $root"
+            }
+
+            if (-not ('ProtectedFilePathNative' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class ProtectedFilePathNative {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
+    private static extern uint QueryDosDeviceW(string name, StringBuilder target, int capacity);
+    public static string GetTarget(string name) {
+        var buffer = new StringBuilder(32768);
+        if (QueryDosDeviceW(name, buffer, buffer.Capacity) == 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return buffer.ToString().Split('\0')[0];
+    }
+}
+'@
+            }
+
+            $volumeId = $volumes[0].DeviceID
+            if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+                throw "Cannot establish volume identity: $root"
+            }
+
+            $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
+            $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+            $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
+
+            if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
+                throw "Redirected or substituted drive letter: $letter"
+            }
+        }
+
+        [int]$readOnlyMask = [int]::MinValue -bor 0x201200A9
+
+        $current = $root
+        for ($i = 0; $i -le $parts.Count; $i++) {
+            $isFile = -not $Directory -and $i -eq $parts.Count
+            if ($i -gt 0) { $current = [IO.Path]::Combine($current,$parts[$i-1]) }
+            $key = if ($isFile) { "F|$current" } else { "D|$current" }
+            if ($null -ne $VerifiedPaths -and $VerifiedPaths.Contains($key)) { continue }
+            $attributes = [IO.File]::GetAttributes($current)
+
+            if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+                throw "Unsafe reparse point: $current"
+            }
+            if ($isFile -eq $attributes.HasFlag([IO.FileAttributes]::Directory)) {
+                throw "Unexpected filesystem object type: $current"
+            }
+
+            # Use the filesystem provider on both Windows PowerShell and PowerShell 7.
+            $acl = Get-Acl -LiteralPath ("Microsoft.PowerShell.Core\FileSystem::" + $current)
+            $sd = [Security.AccessControl.RawSecurityDescriptor]::new(
+                $acl.GetSecurityDescriptorBinaryForm(), 0
+            )
+
+            if ($null -eq $sd.Owner -or $sd.Owner.Value -notin $trustedSids) {
+                if ($AclFailurePath) { $AclFailurePath.Value = $current }
+                throw "Untrusted owner: '$current' (SID: $($sd.Owner.Value))"
+            }
+            if ($null -eq $sd.DiscretionaryAcl -or
+                -not $sd.ControlFlags.HasFlag([Security.AccessControl.ControlFlags]::DiscretionaryAclPresent)) {
+                throw "Missing or NULL DACL: $current"
+            }
+
+            $allowedMask = $readOnlyMask
+            if ($current -eq $root) { $allowedMask = $allowedMask -bor 0x4 }
+
+            foreach ($ace in $sd.DiscretionaryAcl) {
+                if ($ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly)) { continue }
+                if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback) {
+                    throw "Unsupported ACL entry in '$current': $($ace.AceType)"
+                }
+                if ($ace.AceQualifier -eq 'AccessDenied') { continue }
+                if ($ace.AceQualifier -ne 'AccessAllowed') {
+                    throw "Unexpected ACL entry in '$current': $($ace.AceType)"
+                }
+
+                $sid = $ace.SecurityIdentifier.Value
+                if ($sid -in $trustedSids) { continue }
+
+                $unsafeRights = $ace.AccessMask -band (-bnot $allowedMask)
+                if ($unsafeRights) {
+                    if ($AclFailurePath) { $AclFailurePath.Value = $current }
+                    $rights = [Security.AccessControl.FileSystemRights]$unsafeRights
+                    throw "Unsafe permissions on '$current': SID=$sid, Rights=$rights"
+                }
+            }
+
+            Write-Verbose "Protected: $current"
+            if ($null -ne $VerifiedPaths) { [void]$VerifiedPaths.Add($key) }
+        }
+        return $true
+    } catch {
+        if ($FailureReason) { $FailureReason.Value = $_.Exception.Message }
+        Write-Verbose "Protection check failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Assert-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Stops before using a file or directory with an unsafe path.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+        throw "Cannot use '$Path'. $reason"
+    }
+}
+
+function New-ProtectedDirectory {
+    <#
+    .SYNOPSIS
+    Creates missing directories with administrator and SYSTEM access only.
+    Checks existing directories without changing their permissions.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($Path -notmatch '^[A-Za-z]:\\') { throw "Expected an absolute local path: $Path" }
+    $directory = [IO.DirectoryInfo]::new($Path)
+    if (-not $directory.Exists) {
+        if (-not $directory.Parent) { throw "Cannot create drive root '$Path'." }
+        New-ProtectedDirectory -Path $directory.Parent.FullName -VerifiedPaths $VerifiedPaths
+
+        # Set the protected DACL at creation, before writing anything inside.
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            [IO.FileSystemAclExtensions]::Create($directory, $acl)
+        } else {
+            $directory.Create($acl)
+        }
+    }
+
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+        throw "Cannot use directory '$Path'. $reason"
+    }
+}
+#endregion Generated functions
+
 function Test-ShareLikelyUp {
 <#
 .SYNOPSIS
@@ -351,7 +576,7 @@ function Install-PowerShellModuleNonInteractively {
     }
 }
 
-mkdir -force $DEST_DIR > $null
+New-ProtectedDirectory -Path $DEST_DIR
 
 Install-NuGetNonInteractively
 Set-PSGalleryTrusted
@@ -363,13 +588,19 @@ if ($r.LikelyUp) {
     if (Test-Path $SOURCE_DIR) {
         Write-Host "Copying files from NETLOGON share of the domain:"
         Write-Host "    $SOURCE_DIR"
-        copy "$SOURCE_DIR\*.*" $DEST_DIR\
+        foreach ($file in Get-ChildItem -LiteralPath $SOURCE_DIR -File -ErrorAction Stop) {
+            $installed = Join-Path $DEST_DIR $file.Name
+            if (Test-Path -LiteralPath $installed) { Assert-ProtectedFilePath $installed }
+            Copy-Item -LiteralPath $file.FullName -Destination $installed -ErrorAction Stop
+            Assert-ProtectedFilePath $installed
+        }
         $copiedFilesFromDomain = $true
     }
 }
 
 if (-not $copiedFilesFromDomain) {
     if (Test-Path $MAIN_PREPLAPTOP_SCRIPT) {
+        Assert-ProtectedFilePath $MAIN_PREPLAPTOP_SCRIPT
         Write-Host ""
         $lastWriteTime = (Get-Item $MAIN_PREPLAPTOP_SCRIPT).LastWriteTime
         $lastWriteTimeStr = Get-Date $lastWriteTime -format 'yyyy-MMM-dd'

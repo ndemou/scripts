@@ -312,6 +312,9 @@ function Test-ProtectedFilePath {
     Receives the path with an untrusted owner or unsafe permissions.
     .PARAMETER Directory
     Check an existing directory and its ancestors instead of a file.
+    .PARAMETER VerifiedPaths
+    Optional case-sensitive cache for one read-only pass on one computer.
+    Start empty and discard it after installing or replacing files.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -321,7 +324,8 @@ function Test-ProtectedFilePath {
         [string[]]$AdditionalTrustedSids = @(),
         [ref]$FailureReason,
         [ref]$AclFailurePath,
-        [switch]$Directory
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
     )
 
     $ErrorActionPreference = 'Stop'
@@ -356,14 +360,17 @@ function Test-ProtectedFilePath {
         }
 
         $root = [IO.Path]::GetPathRoot($Path)
-        $letter = $root.Substring(0,2)
-        $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
-        if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
-            throw "File must reside on a local fixed NTFS volume: $root"
-        }
+        # Never share results across different trust policies.
+        if ($AdditionalTrustedSids) { $VerifiedPaths = $null }
+        if ($null -eq $VerifiedPaths -or -not $VerifiedPaths.Contains("D|$root")) {
+            $letter = $root.Substring(0,2)
+            $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
+            if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
+                throw "File must reside on a local fixed NTFS volume: $root"
+            }
 
-        if (-not ('ProtectedFilePathNative' -as [type])) {
-            Add-Type -TypeDefinition @'
+            if (-not ('ProtectedFilePathNative' -as [type])) {
+                Add-Type -TypeDefinition @'
 using System;
 using System.Text;
 using System.ComponentModel;
@@ -379,19 +386,20 @@ public static class ProtectedFilePathNative {
     }
 }
 '@
-        }
+            }
 
-        $volumeId = $volumes[0].DeviceID
-        if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
-            throw "Cannot establish volume identity: $root"
-        }
+            $volumeId = $volumes[0].DeviceID
+            if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+                throw "Cannot establish volume identity: $root"
+            }
 
-        $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
-        $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
-        $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
+            $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
+            $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+            $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
 
-        if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
-            throw "Redirected or substituted drive letter: $letter"
+            if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
+                throw "Redirected or substituted drive letter: $letter"
+            }
         }
 
         [int]$readOnlyMask = [int]::MinValue -bor 0x201200A9
@@ -399,6 +407,9 @@ public static class ProtectedFilePathNative {
         $current = $root
         for ($i = 0; $i -le $parts.Count; $i++) {
             $isFile = -not $Directory -and $i -eq $parts.Count
+            if ($i -gt 0) { $current = [IO.Path]::Combine($current,$parts[$i-1]) }
+            $key = if ($isFile) { "F|$current" } else { "D|$current" }
+            if ($null -ne $VerifiedPaths -and $VerifiedPaths.Contains($key)) { continue }
             $attributes = [IO.File]::GetAttributes($current)
 
             if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
@@ -448,9 +459,7 @@ public static class ProtectedFilePathNative {
             }
 
             Write-Verbose "Protected: $current"
-            if ($i -lt $parts.Count) {
-                $current = [IO.Path]::Combine($current, $parts[$i])
-            }
+            if ($null -ne $VerifiedPaths) { [void]$VerifiedPaths.Add($key) }
         }
         return $true
     } catch {
@@ -459,9 +468,8 @@ public static class ProtectedFilePathNative {
         return $false
     }
 }
-#endregion Generated functions
 
-function Show-WuParentFolderRepair {
+function Show-UnprotectedParentHelp {
     param([string]$Folder)
 
     # Limit the suggested parent change to ordinary tool folders created under a
@@ -489,7 +497,7 @@ Only use these commands if $Folder is a dedicated administrative tools folder.
 They make Administrators the owner, stop inheritance from the drive root, and remove
 the default Authenticated Users Modify grant on this folder only. Existing rules
 for child folders are preserved. Run in PowerShell as administrator, then retry
-WindowsUpdatesHelper to check the rest of the path.
+the script to check the rest of the path.
 "@
     Write-Host @"
 
@@ -506,7 +514,7 @@ WindowsUpdatesHelper to check the rest of the path.
 "@ -ForegroundColor Cyan
 }
 
-function Show-WuUnsafeScriptPath {
+function Show-UnprotectedPathHelp {
     param([string]$Path, [string]$Reason, [string]$AclFailurePath, [switch]$CanPrompt)
 
     Write-Host @"
@@ -546,16 +554,16 @@ a non-admin user can modify it and gain elevated privileges.
     if ($choice -eq '2' -and $parentFailed) {
         Write-Host "Securing $folder alone cannot fix the permissions on $AclFailurePath."
         Write-Host 'Use option 1 for shared, system, or user profile folders.'
-        Show-WuParentFolderRepair -Folder $AclFailurePath
+        Show-UnprotectedParentHelp -Folder $AclFailurePath
         return
     }
     Write-Host 'Run the following commands in PowerShell as administrator.'
     if ($choice -eq '1') {
         Write-Host 'This creates a new folder and stops if that folder already exists.'
         $steps = @'
-    $folder = Join-Path $env:ProgramFiles 'WindowsUpdatesHelper'
+    $folder = Join-Path $env:ProgramFiles ([IO.Path]::GetFileNameWithoutExtension($source))
     $null = New-Item -ItemType Directory -Path $folder
-    $file = Join-Path $folder 'WindowsUpdatesHelper.ps1'
+    $file = Join-Path $folder ([IO.Path]::GetFileName($source))
 '@
     } else {
         Write-Host @'
@@ -605,6 +613,14 @@ For Downloads, Temp, a user profile, or a shared folder, use option 1.
     Write-Host ($commands -join [Environment]::NewLine) -ForegroundColor Cyan
 }
 
+function Test-CanPromptForPath {
+    return [Environment]::UserInteractive -and
+        -not [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -and
+        $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected -and
+        -not ([Environment]::GetCommandLineArgs() -match '^-(?:noni|noninteractive)$')
+}
+#endregion Generated functions
+
 function Assert-Elevated {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p  = New-Object Security.Principal.WindowsPrincipal $id
@@ -622,9 +638,8 @@ function Test-IsSystemAccount {
 $pathFailure = $null
 $aclFailurePath = $null
 if (-not (Test-ProtectedFilePath -Path $PSCommandPath -FailureReason ([ref]$pathFailure) -AclFailurePath ([ref]$aclFailurePath))) {
-    $canPrompt = [Environment]::UserInteractive -and $PSCmdlet.ParameterSetName -ne 'StatusScan' -and
-        -not (Test-IsSystemAccount) -and ($Host.Name -ne 'ConsoleHost' -or -not [Console]::IsInputRedirected)
-    Show-WuUnsafeScriptPath -Path $PSCommandPath -Reason $pathFailure -AclFailurePath $aclFailurePath -CanPrompt:$canPrompt
+    $canPrompt = $PSCmdlet.ParameterSetName -ne 'StatusScan' -and (Test-CanPromptForPath)
+    Show-UnprotectedPathHelp -Path $PSCommandPath -Reason $pathFailure -AclFailurePath $aclFailurePath -CanPrompt:$canPrompt
     if ($PSCmdlet.ParameterSetName -eq 'StatusScan') { [Console]::Error.WriteLine($pathFailure) }
     exit 1
 }

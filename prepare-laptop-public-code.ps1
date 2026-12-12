@@ -28,6 +28,262 @@ Changes to their names must also update caller code and caller documentation.
 #>
 
 
+#region Generated from scripts/release/common-functions.ps1 - do not edit
+function Test-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Checks that a local NTFS file and its ancestors are protected from untrusted changes.
+    .PARAMETER Path
+    Absolute drive path to an existing file of any type.
+    .PARAMETER AdditionalTrustedSids
+    Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.
+    .PARAMETER FailureReason
+    Receives the reason for rejection.
+    .PARAMETER AclFailurePath
+    Receives the path with an untrusted owner or unsafe permissions.
+    .PARAMETER Directory
+    Check an existing directory and its ancestors instead of a file.
+    .PARAMETER VerifiedPaths
+    Optional case-sensitive cache for one read-only pass on one computer.
+    Start empty and discard it after installing or replacing files.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory=$true)]
+        [AllowEmptyString()][AllowNull()][string]$Path,
+        [string[]]$AdditionalTrustedSids = @(),
+        [ref]$FailureReason,
+        [ref]$AclFailurePath,
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($FailureReason) { $FailureReason.Value = $null }
+    if ($AclFailurePath) { $AclFailurePath.Value = $null }
+    try {
+        $trustedSids = @(
+            'S-1-5-18'       # SYSTEM
+            'S-1-5-32-544'   # Administrators
+            'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
+        )
+        foreach ($sid in $AdditionalTrustedSids) {
+            $trustedSids += [Security.Principal.SecurityIdentifier]::new($sid).Value
+        }
+
+        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+            throw 'Use 64-bit PowerShell to avoid filesystem redirection.'
+        }
+
+        if ($Path -notmatch '^[A-Za-z]:\\' -or
+            $Path.Substring(3) -match '[:/"<>|?*%\x00-\x1f]' -or
+            [IO.Path]::GetFullPath($Path) -ne $Path) {
+            throw "Invalid or unsupported file path: $Path"
+        }
+
+        $parts = @()
+        if ($Path.Length -gt 3) { $parts = $Path.Substring(3).Split([char]'\') }
+        foreach ($part in $parts) {
+            if (-not $part -or $part -match '[. ]$') {
+                throw "Noncanonical file path: $Path"
+            }
+        }
+
+        $root = [IO.Path]::GetPathRoot($Path)
+        # Never share results across different trust policies.
+        if ($AdditionalTrustedSids) { $VerifiedPaths = $null }
+        if ($null -eq $VerifiedPaths -or -not $VerifiedPaths.Contains("D|$root")) {
+            $letter = $root.Substring(0,2)
+            $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
+            if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
+                throw "File must reside on a local fixed NTFS volume: $root"
+            }
+
+            if (-not ('ProtectedFilePathNative' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class ProtectedFilePathNative {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
+    private static extern uint QueryDosDeviceW(string name, StringBuilder target, int capacity);
+    public static string GetTarget(string name) {
+        var buffer = new StringBuilder(32768);
+        if (QueryDosDeviceW(name, buffer, buffer.Capacity) == 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return buffer.ToString().Split('\0')[0];
+    }
+}
+'@
+            }
+
+            $volumeId = $volumes[0].DeviceID
+            if ($volumeId -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$') {
+                throw "Cannot establish volume identity: $root"
+            }
+
+            $volumeName = $volumeId.Substring(4).TrimEnd([char]'\')
+            $driveTarget = [ProtectedFilePathNative]::GetTarget($letter)
+            $volumeTarget = [ProtectedFilePathNative]::GetTarget($volumeName)
+
+            if ($driveTarget -ne $volumeTarget -or $driveTarget -notmatch '^\\Device\\HarddiskVolume\d+$') {
+                throw "Redirected or substituted drive letter: $letter"
+            }
+        }
+
+        [int]$readOnlyMask = [int]::MinValue -bor 0x201200A9
+
+        $current = $root
+        for ($i = 0; $i -le $parts.Count; $i++) {
+            $isFile = -not $Directory -and $i -eq $parts.Count
+            if ($i -gt 0) { $current = [IO.Path]::Combine($current,$parts[$i-1]) }
+            $key = if ($isFile) { "F|$current" } else { "D|$current" }
+            if ($null -ne $VerifiedPaths -and $VerifiedPaths.Contains($key)) { continue }
+            $attributes = [IO.File]::GetAttributes($current)
+
+            if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+                throw "Unsafe reparse point: $current"
+            }
+            if ($isFile -eq $attributes.HasFlag([IO.FileAttributes]::Directory)) {
+                throw "Unexpected filesystem object type: $current"
+            }
+
+            # Use the filesystem provider on both Windows PowerShell and PowerShell 7.
+            $acl = Get-Acl -LiteralPath ("Microsoft.PowerShell.Core\FileSystem::" + $current)
+            $sd = [Security.AccessControl.RawSecurityDescriptor]::new(
+                $acl.GetSecurityDescriptorBinaryForm(), 0
+            )
+
+            if ($null -eq $sd.Owner -or $sd.Owner.Value -notin $trustedSids) {
+                if ($AclFailurePath) { $AclFailurePath.Value = $current }
+                throw "Untrusted owner: '$current' (SID: $($sd.Owner.Value))"
+            }
+            if ($null -eq $sd.DiscretionaryAcl -or
+                -not $sd.ControlFlags.HasFlag([Security.AccessControl.ControlFlags]::DiscretionaryAclPresent)) {
+                throw "Missing or NULL DACL: $current"
+            }
+
+            $allowedMask = $readOnlyMask
+            if ($current -eq $root) { $allowedMask = $allowedMask -bor 0x4 }
+
+            foreach ($ace in $sd.DiscretionaryAcl) {
+                if ($ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly)) { continue }
+                if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback) {
+                    throw "Unsupported ACL entry in '$current': $($ace.AceType)"
+                }
+                if ($ace.AceQualifier -eq 'AccessDenied') { continue }
+                if ($ace.AceQualifier -ne 'AccessAllowed') {
+                    throw "Unexpected ACL entry in '$current': $($ace.AceType)"
+                }
+
+                $sid = $ace.SecurityIdentifier.Value
+                if ($sid -in $trustedSids) { continue }
+
+                $unsafeRights = $ace.AccessMask -band (-bnot $allowedMask)
+                if ($unsafeRights) {
+                    if ($AclFailurePath) { $AclFailurePath.Value = $current }
+                    $rights = [Security.AccessControl.FileSystemRights]$unsafeRights
+                    throw "Unsafe permissions on '$current': SID=$sid, Rights=$rights"
+                }
+            }
+
+            Write-Verbose "Protected: $current"
+            if ($null -ne $VerifiedPaths) { [void]$VerifiedPaths.Add($key) }
+        }
+        return $true
+    } catch {
+        if ($FailureReason) { $FailureReason.Value = $_.Exception.Message }
+        Write-Verbose "Protection check failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Assert-ProtectedFilePath {
+    <#
+    .SYNOPSIS
+    Stops before using a file or directory with an unsafe path.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$Directory,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+        throw "Cannot use '$Path'. $reason"
+    }
+}
+
+function New-ProtectedDirectory {
+    <#
+    .SYNOPSIS
+    Creates missing directories with administrator and SYSTEM access only.
+    Checks existing directories without changing their permissions.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Collections.Generic.HashSet[string]]$VerifiedPaths
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($Path -notmatch '^[A-Za-z]:\\') { throw "Expected an absolute local path: $Path" }
+    $directory = [IO.DirectoryInfo]::new($Path)
+    if (-not $directory.Exists) {
+        if (-not $directory.Parent) { throw "Cannot create drive root '$Path'." }
+        New-ProtectedDirectory -Path $directory.Parent.FullName -VerifiedPaths $VerifiedPaths
+
+        # Set the protected DACL at creation, before writing anything inside.
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            [IO.FileSystemAclExtensions]::Create($directory, $acl)
+        } else {
+            $directory.Create($acl)
+        }
+    }
+
+    $reason = $null
+    if (-not (Test-ProtectedFilePath -Path $directory.FullName -Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+        throw "Cannot use directory '$Path'. $reason"
+    }
+}
+
+function Save-VerifiedScriptDownload {
+    <#
+    .SYNOPSIS
+    Checks a staged GitHub Pages download against the same file on the
+    repository's master branch over HTTPS. Both sources must agree.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $ErrorActionPreference = 'Stop'
+    $name = [IO.Path]::GetFileName($Path)
+    if ($name -notmatch '^[a-z0-9._-]+\.ps1$') { throw "Invalid script name: $name" }
+    Assert-ProtectedFilePath -Path ([IO.Path]::GetDirectoryName($Path)) -Directory
+    if (Test-Path -LiteralPath $Path) { throw "Expected a new staging file: $Path" }
+    $download = "$Path.$([guid]::NewGuid()).download"
+    $reference = "$download.check"
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "https://ndemou.github.io/scripts/$name" -OutFile $download -MaximumRedirection 0
+        Assert-ProtectedFilePath $download
+        Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/ndemou/scripts/master/$name" -OutFile $reference -MaximumRedirection 0
+        if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne
+            (Get-FileHash -LiteralPath $reference -Algorithm SHA256).Hash) {
+            throw "Published file differs from the repository. Refusing to install $name."
+        }
+        [IO.File]::Move($download, $Path)
+    } finally {
+        [IO.File]::Delete($download)
+        [IO.File]::Delete($reference)
+    }
+}
+#endregion Generated functions
+
 function Write-RedMessage($msg) { Write-Host -ForegroundColor Red $msg }
 
 function Write-YellowMessage($msg) { Write-Host -ForegroundColor Yellow $msg }
@@ -115,6 +371,7 @@ function Get-AnyDeskId() {
     )
     foreach ($exe in $candidates) {
         if (Test-Path $exe) {
+            if (Test-AdministratorAccess) { Assert-ProtectedFilePath $exe }
             $out = & $exe --get-id 2>$null
             if ($out) {
                 $id = ($out | Select-String '\d').Line | ForEach-Object {
@@ -181,6 +438,10 @@ function Assert-AdministratorAccess(){
 }
 
 function Start-LaptopPreparationTranscript($terse_line) {
+    New-ProtectedDirectory 'C:\IT\log'
+    foreach ($log in 'C:\IT\log\prepare-laptop.verbose.log', 'C:\IT\log\prepare-laptop.short.log') {
+        if (Test-Path -LiteralPath $log) { Assert-ProtectedFilePath $log }
+    }
     Start-Transcript -Append -Path c:\it\log\prepare-laptop.verbose.log > $null
     $ts = (Get-Date -format yyyy-MM-dd` HH:mm:ss)
     $username = Get-LoggedInUserName
@@ -482,17 +743,14 @@ function Update-MotherboardHistory() {
 }
 
 function Invoke-MinimumSetup {
+    foreach ($folder in 'data','log','logs','temp','bin','config') {
+        New-ProtectedDirectory -Path (Join-Path 'C:\IT' $folder)
+    }
     $FLAG_FILE = "c:\it\data\flag_prepare_laptop_initial_setup_done"
     if (Test-Path $FLAG_FILE) {
         Write-Host "One-time installations already performed - skipping" -ForegroundColor DarkGray
     } else {
         Write-Host "Performing one-time installations (NuGet & PSWindowsUpdateI don't see the file: $FLAG_FILE)" -ForegroundColor DarkGray
-        mkdir -force c:\it > $null
-        mkdir -force c:\it\data > $null
-        mkdir -force c:\it\logs > $null
-        mkdir -force c:\it\temp > $null
-        mkdir -force c:\it\bin > $null
-        mkdir -force c:\it\config > $null
         try {
             Write-Host "Installing NuGet & PSWindowsUpdate" -ForegroundColor DarkGray
             Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force
@@ -660,10 +918,12 @@ function enlCleanupTempDirs {
 #TODO use the uninstall script that Kvan wrote
 function enlUninstallAnydeskIfPresent {
     if (Test-Path "C:\Program Files (x86)\AnyDesk\AnyDesk.exe") {
+        Assert-ProtectedFilePath 'C:\Program Files (x86)\AnyDesk\AnyDesk.exe'
         & "C:\Program Files (x86)\AnyDesk\AnyDesk.exe" --uninstall
         Remove-Item C:\Users\*\AppData\Roaming\AnyDesk\*.conf -Force
     }
     if (Test-Path "C:\Program Files\AnyDesk\AnyDesk.exe") {
+        Assert-ProtectedFilePath 'C:\Program Files\AnyDesk\AnyDesk.exe'
         & "C:\Program Files\AnyDesk\AnyDesk.exe" --uninstall
         Remove-Item C:\Users\*\AppData\Roaming\AnyDesk\*.conf -Force
     }
@@ -843,15 +1103,30 @@ function enlDeleteOldEnlogicUsers {
 function enlScanForVirus {
     Assert-AdministratorAccess
     Start-LaptopPreparationTranscript "enlScanForVirus"
-    Write-Host   "`n`nDownloading Run-DismSfc.ps1" -ForegroundColor cyan
-    $dir="C:\IT\bin";$f="Run-DismSfc.ps1";iwr -useb https://ndemou.github.io/scripts/$f -out $dir\$f
-    Write-Host   "`nRunning Run-DismSfc.ps1" -ForegroundColor cyan
-    & "c:\it\bin\Run-DismSfc.ps1"
-    Write-Host   "Updating AV signatures" -ForegroundColor cyan
-    Update-MpSignature
-    Write-Host   "Scanning for virus (FULL system scan)" -ForegroundColor cyan
-    Start-MpScan -ScanType FullScan
-    Stop-Transcript > $null
+    try {
+        Write-Host   "`n`nDownloading Run-DismSfc.ps1" -ForegroundColor cyan
+        $dir = 'C:\IT\bin'
+        $scriptFile = Join-Path $dir 'Run-DismSfc.ps1'
+        $stage = Join-Path $dir ([guid]::NewGuid().ToString())
+        New-ProtectedDirectory $stage
+        try {
+            $download = Join-Path $stage 'Run-DismSfc.ps1'
+            Save-VerifiedScriptDownload $download
+            if (Test-Path -LiteralPath $scriptFile) { Assert-ProtectedFilePath $scriptFile }
+            Move-Item -LiteralPath $download -Destination $scriptFile -Force -ErrorAction Stop
+        } finally {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop
+        }
+        Write-Host   "`nRunning Run-DismSfc.ps1" -ForegroundColor cyan
+        Assert-ProtectedFilePath $scriptFile
+        & $scriptFile
+        Write-Host   "Updating AV signatures" -ForegroundColor cyan
+        Update-MpSignature
+        Write-Host   "Scanning for virus (FULL system scan)" -ForegroundColor cyan
+        Start-MpScan -ScanType FullScan
+    } finally {
+        Stop-Transcript > $null
+    }
 }
 
 
@@ -859,20 +1134,46 @@ function enlSdeleteC {
     Assert-AdministratorAccess
     write-output "Running sdelete"
     Start-LaptopPreparationTranscript "enlSdeleteC"
-    # securely erase any trace of deleted data from disk c:
-    #---------------------------------------------------------
-    C:
-    Set-Location c:\it\bin
-    if (!(Test-Path -Path sdelete64.exe)) {
-        Invoke-WebRequest -Uri https://download.sysinternals.com/files/SDelete.zip -OutFile sdelete.zip
-        Expand-Archive sdelete.zip -DestinationPath .
-        # "accept" the sysinternals EULA -- https://hahndorf.eu/blog/post/2010/03/07/WorkAroundSysinternalsLicensePopups
-        reg.exe ADD HKCU\Software\Sysinternals /v EulaAccepted /t REG_DWORD /d 1 /f
-        reg.exe ADD HKU\.DEFAULT\Software\Sysinternals /v EulaAccepted /t REG_DWORD /d 1 /f
+    try {
+        # securely erase any trace of deleted data from disk c:
+        #---------------------------------------------------------
+        $ErrorActionPreference = 'Stop'
+        $dir = 'C:\IT\bin'
+        New-ProtectedDirectory $dir
+        $exe = Join-Path $dir 'sdelete64.exe'
+        if (-not (Test-Path -LiteralPath $exe)) {
+            $stage = Join-Path $dir ([guid]::NewGuid().ToString())
+            New-ProtectedDirectory $stage
+            try {
+                $zip = Join-Path $stage 'SDelete.zip'
+                Invoke-WebRequest -UseBasicParsing -Uri https://download.sysinternals.com/files/SDelete.zip -OutFile $zip
+                Expand-Archive -LiteralPath $zip -DestinationPath $stage
+                $download = Join-Path $stage 'sdelete64.exe'
+                Assert-SDeletePublisher $download
+                Move-Item -LiteralPath $download -Destination $exe
+            } finally {
+                Remove-Item -LiteralPath $stage -Recurse -Force
+            }
+            # "accept" the sysinternals EULA -- https://hahndorf.eu/blog/post/2010/03/07/WorkAroundSysinternalsLicensePopups
+            reg.exe ADD HKCU\Software\Sysinternals /v EulaAccepted /t REG_DWORD /d 1 /f
+            reg.exe ADD HKU\.DEFAULT\Software\Sysinternals /v EulaAccepted /t REG_DWORD /d 1 /f
+        }
+        Write-Host "Really clearing the bytes from disk using sdelete. This will take a LOT of time..."
+        Assert-SDeletePublisher $exe
+        & $exe -nobanner -c C:
+    } finally {
+        Stop-Transcript > $null
     }
-    Write-Host "Really clearing the bytes from disk using sdelete. This will take a LOT of time..."
-    .\sdelete64.exe -nobanner -c C:
-    Stop-Transcript > $null
+}
+
+function Assert-SDeletePublisher([string]$Path) {
+    Assert-ProtectedFilePath $Path
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+    if ($signature.Status -ne 'Valid' -or
+        $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'Microsoft Corporation' -or
+        [Diagnostics.FileVersionInfo]::GetVersionInfo($Path).OriginalFilename -notin 'sdelete.exe','sdelete64.exe') {
+        throw "Expected Microsoft-signed SDelete at '$Path'."
+    }
 }
 
 function Add-WifiProfile {
