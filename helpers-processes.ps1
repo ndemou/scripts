@@ -5,60 +5,6 @@
 ##############################################################
 
 <#
-.DESCRIPTION
-Quotes a string so it can be safely passed as a single argument to a Windows process via CreateProcess, following the exact Win32 command-line parsing rules. It ensures arguments containing spaces, quotes, or trailing backslashes are preserved exactly as intended when reconstructed by the target program.
-
-	'simple'				=> simple
-	'hello world'			=> "hello world"
-	'He said "hello"'		=> "He said \"hello\""
-	'C:\Temp\'				=> "C:\Temp\\"
-	'C:\Path With Spaces\'	=> "C:\Path With Spaces\\"
-	'C:\X\"Y"\Z\'			=> "C:\X\\\"Y\\\"\Z\\"
-#>
-function Quote-Win32Arg([AllowNull()][string]$s) {
-  if ($null -eq $s) { return '""' }
-  if ($s.Length -eq 0) { return '""' }
-  if ($s -notmatch '[\s"]') { return $s }
-  $sb = New-Object System.Text.StringBuilder
-  [void]$sb.Append('"')
-  $i = 0
-  while ($i -lt $s.Length) {
-    $ch = $s[$i]
-    if ($ch -eq '\') {
-      $bs = 0
-      while ($i -lt $s.Length -and $s[$i] -eq '\') { $bs++; $i++ }
-      if ($i -eq $s.Length) { [void]$sb.Append(('\' * ($bs * 2))); break }
-      if ($s[$i] -eq '"') { [void]$sb.Append(('\' * ($bs * 2 + 1))); [void]$sb.Append('"'); $i++ }
-      else { [void]$sb.Append(('\' * $bs)) }
-      continue
-    }
-    if ($ch -eq '"') { [void]$sb.Append('\\"'); $i++; continue }
-    [void]$sb.Append($ch); $i++
-  }
-  [void]$sb.Append('"')
-  $sb.ToString()
-}
-
-<#
-.SYNOPSIS
-Constructs a valid Win32 command-line string from a list of arguments.
-
-.DESCRIPTION
-Iterates through a collection of arguments, applies Win32 escaping to each (via Quote-Win32Arg), and joins them with spaces. This creates a single string safe for use with APIs like System.Diagnostics.Process or CreateProcess.
-
-    ['git', 'commit', '-m', 'Msg']           => git commit -m Msg
-    ['app.exe', 'C:\Program Files\', '/v']   => app.exe "C:\Program Files\\" /v
-    ['echo', '', 'foo']                      => echo "" foo
-
-.PARAMETER ArgumentList
-The collection of objects (strings) to be joined. Objects are converted to strings before quoting.
-#>
-function Join-Win32CommandLine {
-  param([Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$ArgumentList)
-  (($ArgumentList | ForEach-Object { Quote-Win32Arg ([string]$_) }) -join ' ')
-}
-
-<#
 .SYNOPSIS
 Escapes a value as a PowerShell single-quoted string literal.
 #>
@@ -105,6 +51,86 @@ function New-DetachedPSScriptRemoteCommandLine {
   $encodedCommand = ConvertTo-PowerShellEncodedCommand -Command $command
 
   Join-Win32CommandLine -ArgumentList ($baseArguments + @('-EncodedCommand', $encodedCommand))
+}
+
+#region Generated from scripts/release/common-functions.ps1 - do not edit
+function Quote-Win32Arg {
+<#
+.DESCRIPTION
+Quotes a string so it can be safely passed as a single argument to a Windows process via CreateProcess, following the exact Win32 command-line parsing rules. It ensures arguments containing spaces, quotes, or trailing backslashes are preserved exactly as intended when reconstructed by the target program.
+
+	'simple'				=> simple
+	'hello world'			=> "hello world"
+	'He said "hello"'		=> "He said \"hello\""
+	'C:\Temp\'				=> "C:\Temp\\"
+	'C:\Path With Spaces\'	=> "C:\Path With Spaces\\"
+	'C:\X\"Y"\Z\'			=> "C:\X\\\"Y\\\"\Z\\"
+#>
+  param([Alias('s')][AllowNull()][string]$InputString)
+
+  if ($null -eq $InputString) { return '""' }
+  if ($InputString.Length -eq 0) { return '""' }
+  if ($InputString -notmatch '[\s"]') { return $InputString }
+
+  $builder = New-Object System.Text.StringBuilder
+  [void]$builder.Append('"')
+  $index = 0
+  while ($index -lt $InputString.Length) {
+    $character = $InputString[$index]
+    if ($character -eq '\') {
+      $backslashCount = 0
+      while ($index -lt $InputString.Length -and $InputString[$index] -eq '\') {
+        $backslashCount++
+        $index++
+      }
+
+      if ($index -eq $InputString.Length) {
+        [void]$builder.Append(('\' * ($backslashCount * 2)))
+        break
+      }
+
+      if ($InputString[$index] -eq '"') {
+        [void]$builder.Append(('\' * ($backslashCount * 2 + 1)))
+        [void]$builder.Append('"')
+        $index++
+      }
+      else {
+        [void]$builder.Append(('\' * $backslashCount))
+      }
+      continue
+    }
+
+    if ($character -eq '"') {
+      [void]$builder.Append('\\"')
+      $index++
+      continue
+    }
+
+    [void]$builder.Append($character)
+    $index++
+  }
+
+  [void]$builder.Append('"')
+  return $builder.ToString()
+}
+
+function Join-Win32CommandLine {
+<#
+.SYNOPSIS
+Constructs a valid Win32 command-line string from a list of arguments.
+
+.DESCRIPTION
+Iterates through a collection of arguments, applies Win32 escaping to each (via Quote-Win32Arg), and joins them with spaces. This creates a single string safe for use with APIs like System.Diagnostics.Process or CreateProcess.
+
+    ['git', 'commit', '-m', 'Msg']           => git commit -m Msg
+    ['app.exe', 'C:\Program Files\', '/v']   => app.exe "C:\Program Files\\" /v
+    ['echo', '', 'foo']                      => echo "" foo
+
+.PARAMETER ArgumentList
+The collection of objects (strings) to be joined. Objects are converted to strings before quoting.
+#>
+  param([Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$ArgumentList)
+  (($ArgumentList | ForEach-Object { Quote-Win32Arg ([string]$_) }) -join ' ')
 }
 
 function Test-ProtectedFilePath {
@@ -498,17 +524,17 @@ boundaries).
     $argParts = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptFullName)
     if ($ScriptArguments) { $argParts += $ScriptArguments }
     elseif ($RawArgumentsAvoidMe) { $argParts += $RawArgumentsAvoidMe }
-  
+
     $argString = Join-Win32CommandLine -ArgumentList $argParts
     if ([string]::IsNullOrWhiteSpace($argString)) { throw "Internal error: produced empty argument string for task action." }
-  
+
     $Action = New-ScheduledTaskAction -Execute $psExe -Argument $argString -ErrorAction Stop
   }
 
   if (-not $Action) {
     throw "Internal error: Scheduled task action was not created."
   }
-  
+
   $Trigger = $null
   switch ($ScheduleType) {
     'Startup' { $Trigger = New-ScheduledTaskTrigger -AtStartup }
@@ -524,7 +550,7 @@ boundaries).
     }
     'Manual' { $Trigger = $null }
   }
-  # Note that in all repeating cases above we don't define $Trigger.Repetition.Duration 
+  # Note that in all repeating cases above we don't define $Trigger.Repetition.Duration
   # so that the task repeats forever
 
   $Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
@@ -537,7 +563,7 @@ boundaries).
 
   $taskPathWithSlash = if ($TaskPath.EndsWith('\')) { $TaskPath } else { $TaskPath + '\' }
   $targetDisplay = "$taskPathWithSlash$TaskName"
-  
+
   $registerParams = @{
     TaskName    = $TaskName
     TaskPath    = $taskPathWithSlash
@@ -577,6 +603,7 @@ boundaries).
 
   $task
 }
+#endregion Generated functions
 
 function Invoke-DetachedScriptLocally {
 <#

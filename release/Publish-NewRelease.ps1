@@ -4,21 +4,26 @@ Runs all local tests and rebuilds index.html when they pass.
 
 .DESCRIPTION
 This is the publish step for this repository's static script index, not a
-GitHub Release workflow. It executes every PowerShell test script under
+GitHub Release workflow. It checks generated regions and the updater mirror
+against the GetComputerHealth checkout, then runs every PowerShell test under
 .\tests\ and stops on the first failure. It also runs Python unittest
 discovery for tests\test_*.py. If all tests pass, it runs python
-.\build_index.py to regenerate index.html.
+.\release\build_index.py to regenerate index.html.
 #>
 
 [CmdletBinding()]
-param()
+param(
+  [string]$GetComputerHealthRoot
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $testsRoot = Join-Path $repoRoot 'tests'
-$buildIndexPath = Join-Path $repoRoot 'build_index.py'
+$buildIndexPath = Join-Path $PSScriptRoot 'build_index.py'
+
+& (Join-Path $PSScriptRoot 'Sync-EmbeddedFunctions.ps1') -Check -GetComputerHealthRoot $GetComputerHealthRoot
 
 if (-not (Test-Path -LiteralPath $testsRoot -PathType Container)) {
   throw "Tests folder not found: $testsRoot"

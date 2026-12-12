@@ -297,6 +297,7 @@ param(
 # START
 #       Generic Helper Functions
 # -------------------------------------------------------------------------------------------------
+#region Generated from scripts/release/common-functions.ps1 - do not edit
 function Test-ProtectedFilePath {
     <#
     .SYNOPSIS
@@ -458,6 +459,7 @@ public static class ProtectedFilePathNative {
         return $false
     }
 }
+#endregion Generated functions
 
 function Show-WuParentFolderRepair {
     param([string]$Folder)

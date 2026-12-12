@@ -2,6 +2,7 @@
 A collection of helper functions for handling files
 #>
 
+#region Generated from scripts/release/common-functions.ps1 - do not edit
 function Test-ProtectedFilePath {
     <#
     .SYNOPSIS
@@ -195,6 +196,7 @@ function New-ProtectedDirectory {
         throw "Cannot use directory '$Path'. $reason"
     }
 }
+#endregion Generated functions
 
 function Get-HardLinks {
 <# 

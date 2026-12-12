@@ -338,6 +338,18 @@
           <summary>Read more</summary>
           <div class="function-panel">
           <div class="function-entry">
+            <p class="function-name"><strong>ConvertTo-PowerShellSingleQuotedString</strong></p>
+            <p class="function-synopsis">Escapes a value as a PowerShell single-quoted string literal.</p>
+          </div>
+          <div class="function-entry">
+            <p class="function-name"><strong>ConvertTo-PowerShellEncodedCommand</strong></p>
+            <p class="function-synopsis">Encodes PowerShell source text for powershell.exe -EncodedCommand.</p>
+          </div>
+          <div class="function-entry">
+            <p class="function-name"><strong>New-DetachedPSScriptRemoteCommandLine</strong></p>
+            <p class="function-synopsis">Builds the remote powershell.exe command line for Invoke-DetachedPSScript.</p>
+          </div>
+          <div class="function-entry">
             <p class="function-name"><strong>Quote-Win32Arg</strong></p>
             <p class="function-synopsis">Quotes a string so it can be safely passed as a single argument to a Windows process via CreateProcess, following the exact Win32 command-line parsing rules. It ensures arguments containing spaces, quotes, or trailing backslashes are preserved exactly as intended when reconstructed by the target program. &#x27;simple&#x27;				=&gt; simple &#x27;hello world&#x27;			=&gt; &quot;hello world&quot; &#x27;He said &quot;hello&quot;&#x27;		=&gt; &quot;He said \&quot;hello\&quot;&quot; &#x27;C:\Temp\&#x27;				=&gt; &quot;C:\Temp\\&quot; &#x27;C:\Path With Spaces\&#x27;	=&gt; &quot;C:\Path With Spaces\\&quot; &#x27;C:\X\&quot;Y&quot;\Z\&#x27;			=&gt; &quot;C:\X\\\&quot;Y\\\&quot;\Z\\&quot;</p>
           </div>
@@ -350,18 +362,6 @@
               <p class="script-details-text">[&#x27;git&#x27;, &#x27;commit&#x27;, &#x27;-m&#x27;, &#x27;Msg&#x27;]           =&gt; git commit -m Msg<br>[&#x27;app.exe&#x27;, &#x27;C:\Program Files\&#x27;, &#x27;/v&#x27;]   =&gt; app.exe &quot;C:\Program Files\\&quot; /v<br>[&#x27;echo&#x27;, &#x27;&#x27;, &#x27;foo&#x27;]                      =&gt; echo &quot;&quot; foo</p>
               <p class="script-details-text">.PARAMETER ArgumentList<br>The collection of objects (strings) to be joined. Objects are converted to strings before quoting.</p>
             </details>
-          </div>
-          <div class="function-entry">
-            <p class="function-name"><strong>ConvertTo-PowerShellSingleQuotedString</strong></p>
-            <p class="function-synopsis">Escapes a value as a PowerShell single-quoted string literal.</p>
-          </div>
-          <div class="function-entry">
-            <p class="function-name"><strong>ConvertTo-PowerShellEncodedCommand</strong></p>
-            <p class="function-synopsis">Encodes PowerShell source text for powershell.exe -EncodedCommand.</p>
-          </div>
-          <div class="function-entry">
-            <p class="function-name"><strong>New-DetachedPSScriptRemoteCommandLine</strong></p>
-            <p class="function-synopsis">Builds the remote powershell.exe command line for Invoke-DetachedPSScript.</p>
           </div>
           <div class="function-entry">
             <p class="function-name"><strong>Test-ProtectedFilePath</strong></p>
@@ -797,10 +797,10 @@
           <a class="script-link" href="Update-GetHealthCode.ps1">Update-GetHealthCode.ps1</a>
           <button class="copy-button" data-copy="$dir=&quot;C:\IT\bin&quot;;$f=&quot;Update-GetHealthCode.ps1&quot;;mkdir $dir -force &gt;$null;iwr -useb https://ndemou.github.io/scripts/$f -out $dir\$f" title="Copy download command for Update-GetHealthCode.ps1" aria-label="Copy download command for Update-GetHealthCode.ps1"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 2.75A1.75 1.75 0 0 1 6.75 1h5.5A1.75 1.75 0 0 1 14 2.75v6.5A1.75 1.75 0 0 1 12.25 11h-5.5A1.75 1.75 0 0 1 5 9.25zm1.75-.25a.25.25 0 0 0-.25.25v6.5c0 .138.112.25.25.25h5.5a.25.25 0 0 0 .25-.25v-6.5a.25.25 0 0 0-.25-.25z"></path><path d="M2 5.75C2 4.784 2.784 4 3.75 4h.5a.75.75 0 0 1 0 1.5h-.5a.25.25 0 0 0-.25.25v6.5c0 .138.112.25.25.25h5.5a.25.25 0 0 0 .25-.25v-.5a.75.75 0 0 1 1.5 0v.5A1.75 1.75 0 0 1 9.25 14h-5.5A1.75 1.75 0 0 1 2 12.25z"></path></svg>          </button>
         </div>
-          <p class="script-synopsis">Ensures all health-check scripts and PS Modules are installed &amp; up-to-date.</p>
+          <p class="script-synopsis">Installs or updates the GetComputerHealth scripts from a release package.</p>
         <details class="script-details">
           <summary>Read more</summary>
-          <p class="script-details-text">Missing files are created. Existing files that differ are replaced.<br>Identical files are left unchanged. If this script updates itself,<br>it re-invokes the updated copy. When replacing a file, backup copies<br>are created in the backups directory.<br>Will set PSGallery as Trusted.</p>
+          <p class="script-details-text">Missing files are created. Existing files that differ are replaced.<br>Identical files are left unchanged. If this script updates itself,<br>it re-invokes the updated copy. When replacing a file, backup copies<br>are created in the installation&#x27;s temp directory.<br>Does not install PowerShell modules or change PSGallery trust settings.</p>
           <p class="script-details-text">The updater also tracks a small &quot;release marker&quot; for the currently<br>installed code and for the target update source. A release marker is a<br>stable identifier for a specific release source, typically derived from<br>GitHub release metadata or from a manually supplied zip file name plus<br>its content hash. These markers are cached locally and let the updater<br>decide whether the requested update is already installed, whether it can<br>skip re-downloading or reapplying files, and when `-Reinstall` should<br>force the update to run again.</p>
           <p class="script-details-text">.PARAMETER Reinstall<br>Forces reinstall even when installed release matches target release.</p>
           <p class="script-details-text">.PARAMETER UpdateFromZip<br>Overides the default which is to fetch the latest GitHub release.</p>
@@ -809,11 +809,11 @@
           <p class="script-details-text">.PARAMETER Config<br>Hashtable or PowerShell data file path for customized installs. `Options.InstallDir`<br>sets the install root; `ConfigFiles` writes named .psd1 files under the config folder.</p>
           <p class="script-details-text">.PARAMETER SelfRerunCount<br>Internal use only. Tracks the one-time self-rerun pass count.</p>
           <p class="script-details-text">.PARAMETER PersistReleaseMarker<br>Internal use only. Carries the resolved release marker across self-rerun.</p>
-          <p class="script-details-text">.PARAMETER Config<br>Optional installer customization. Pass either a hashtable or the path to a PowerShell data file.<br>The top-level Options branch changes installer behavior. The top-level ConfigFiles branch<br>creates PowerShell data files under the installation config directory.</p>
+          <p class="script-details-text">.PARAMETER StagedRelease<br>Internal use only. Reuses the release prepared by the first pass.</p>
           <p class="script-details-text">.PARAMETER GenerateConfigPsd1<br>Creates a template PowerShell data file named GetComputerHealth.install.psd1 in the current<br>working directory, then exits. Customize that file and pass its path to -Config.</p>
           <p class="script-details-text">.PARAMETER ScheduleDailyInvokationAt<br>Creates or updates a daily scheduled task for Invoke-GetComputerHealth.ps1<br>at the specified 24-hour time in HH:mm format, then exits. The script and<br>its parent directories must be protected from untrusted changes.</p>
           <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>.\Update-GetHealthCode.ps1</p>
-          <p class="script-details-text">Checks the locally cached latest-release metadata, refreshes it from<br>GitHub when needed, and installs the latest published release when it is<br>newer than the currently installed release marker.</p>
+          <p class="script-details-text">Checks the locally cached latest-release metadata, refreshes it from<br>GitHub when needed, and installs the latest published release when its<br>marker/version is not equivalent to the installed release, unless disabled by config.</p>
           <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>.\Update-GetHealthCode.ps1 -UpdateFromZip C:\Downloads\GetComputerHealth-v4.4.3.zip</p>
           <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>.\Update-GetHealthCode.ps1 -ScheduleDailyInvokationAt 07:12</p>
         </details>
@@ -907,7 +907,7 @@
       Source repository:
       <a href="https://github.com/ndemou/scripts">github.com/ndemou/scripts</a>
     </p>
-    <p class="footer">Last updated at 2026-12-12 08:28 UTC</p>
+    <p class="footer">Last updated at 2026-12-12 10:37 UTC</p>
   </main>
   <script>
     document.addEventListener("click", async (event) => {

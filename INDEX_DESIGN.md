@@ -13,18 +13,19 @@ The index is intended to act as a lightweight script catalog for GitHub Pages:
 
 ## Scope
 
-The generated index applies to all script files in this repository with these extensions:
+The generated index applies to published scripts with these extensions
 
 - `*.ps1`
 - `*.sh`
 
-The page should list every matching script in the repo, not just a hand-maintained subset.
+Follow [DESIGN.md](DESIGN.md) for shared source, generated code and release checks.
 
 ## Content Discovery Rules
 
 ### Script inclusion
 
-- Include every `ps1` and `sh` file in the repository.
+- Include `ps1` and `sh` files outside `release/`, `tests/`, `__pycache__/` and `.git/`.
+- Keep the index builder and other maintenance tools in `release/`.
 - The index should be generated automatically from the repo contents.
 - Script links should point directly to the script files using repo-relative paths.
 - Script links should not use a leading `./`.

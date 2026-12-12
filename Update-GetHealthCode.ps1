@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-Ensures all health-check scripts and PS Modules are installed & up-to-date.
+Installs or updates the GetComputerHealth scripts from a release package.
 
 .DESCRIPTION
 Missing files are created. Existing files that differ are replaced.
 Identical files are left unchanged. If this script updates itself,
 it re-invokes the updated copy. When replacing a file, backup copies
-are created in the backups directory.
-Will set PSGallery as Trusted.
+are created in the installation's temp directory.
+Does not install PowerShell modules or change PSGallery trust settings.
 
 The updater also tracks a small "release marker" for the currently
 installed code and for the target update source. A release marker is a
@@ -43,10 +43,8 @@ Internal use only. Tracks the one-time self-rerun pass count.
 .PARAMETER PersistReleaseMarker
 Internal use only. Carries the resolved release marker across self-rerun.
 
-.PARAMETER Config
-Optional installer customization. Pass either a hashtable or the path to a PowerShell data file.
-The top-level Options branch changes installer behavior. The top-level ConfigFiles branch
-creates PowerShell data files under the installation config directory.
+.PARAMETER StagedRelease
+Internal use only. Reuses the release prepared by the first pass.
 
 .PARAMETER GenerateConfigPsd1
 Creates a template PowerShell data file named GetComputerHealth.install.psd1 in the current
@@ -61,8 +59,8 @@ its parent directories must be protected from untrusted changes.
 .\Update-GetHealthCode.ps1
 
 Checks the locally cached latest-release metadata, refreshes it from
-GitHub when needed, and installs the latest published release when it is
-newer than the currently installed release marker.
+GitHub when needed, and installs the latest published release when its
+marker/version is not equivalent to the installed release, unless disabled by config.
 
 .EXAMPLE
 .\Update-GetHealthCode.ps1 -UpdateFromZip C:\Downloads\GetComputerHealth-v4.4.3.zip
@@ -81,7 +79,8 @@ param(
   [switch]$GenerateConfigPsd1,
   [ValidatePattern('^\d{2}:\d{2}$')][string]$ScheduleDailyInvokationAt,
   [Parameter(DontShow=$true)][int]$SelfRerunCount = 0,
-  [Parameter(DontShow=$true)][string]$PersistReleaseMarker
+  [Parameter(DontShow=$true)][string]$PersistReleaseMarker,
+  [Parameter(DontShow=$true)][hashtable]$StagedRelease
 )
 
 
@@ -181,8 +180,26 @@ function Write-UpdateEvent {
   Write-Host $Message
 }
 
+function Write-UpdateTiming {
+  param([string]$Phase, [System.Diagnostics.Stopwatch]$Timer)
+
+  Write-UpdateEvent ('Timing: {0} took {1:F3} s' -f $Phase, $Timer.Elapsed.TotalSeconds)
+}
+
+#region Generated from scripts/release/common-functions.ps1 - do not edit
 function Quote-Win32Arg {
-  param([AllowNull()][string]$InputString)
+<#
+.DESCRIPTION
+Quotes a string so it can be safely passed as a single argument to a Windows process via CreateProcess, following the exact Win32 command-line parsing rules. It ensures arguments containing spaces, quotes, or trailing backslashes are preserved exactly as intended when reconstructed by the target program.
+
+	'simple'				=> simple
+	'hello world'			=> "hello world"
+	'He said "hello"'		=> "He said \"hello\""
+	'C:\Temp\'				=> "C:\Temp\\"
+	'C:\Path With Spaces\'	=> "C:\Path With Spaces\\"
+	'C:\X\"Y"\Z\'			=> "C:\X\\\"Y\\\"\Z\\"
+#>
+  param([Alias('s')][AllowNull()][string]$InputString)
 
   if ($null -eq $InputString) { return '""' }
   if ($InputString.Length -eq 0) { return '""' }
@@ -231,13 +248,22 @@ function Quote-Win32Arg {
 }
 
 function Join-Win32CommandLine {
-  param([Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$ArgumentList)
+<#
+.SYNOPSIS
+Constructs a valid Win32 command-line string from a list of arguments.
 
-  $quotedArguments = @()
-  foreach ($argument in $ArgumentList) {
-    $quotedArguments += (Quote-Win32Arg -InputString ([string]$argument))
-  }
-  return ($quotedArguments -join ' ')
+.DESCRIPTION
+Iterates through a collection of arguments, applies Win32 escaping to each (via Quote-Win32Arg), and joins them with spaces. This creates a single string safe for use with APIs like System.Diagnostics.Process or CreateProcess.
+
+    ['git', 'commit', '-m', 'Msg']           => git commit -m Msg
+    ['app.exe', 'C:\Program Files\', '/v']   => app.exe "C:\Program Files\\" /v
+    ['echo', '', 'foo']                      => echo "" foo
+
+.PARAMETER ArgumentList
+The collection of objects (strings) to be joined. Objects are converted to strings before quoting.
+#>
+  param([Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$ArgumentList)
+  (($ArgumentList | ForEach-Object { Quote-Win32Arg ([string]$_) }) -join ' ')
 }
 
 function Test-ProtectedFilePath {
@@ -435,6 +461,113 @@ function New-ProtectedDirectory {
 }
 
 function New-ScheduledTaskForPSScript {
+  <#
+.SYNOPSIS
+Registers a Windows Scheduled Task that runs a PowerShell script as SYSTEM.
+
+.DESCRIPTION
+Creates or updates a scheduled task that runs the script specified by
+-ScriptPath using Windows PowerShell (powershell.exe).
+
+The task is registered under -TaskPath and -TaskName (a default name is
+chosen when -TaskName is not provided). If a task with the same name
+already exists at that path, it is replaced.
+
+The task runs as the built-in SYSTEM account with highest run level. Task
+settings limit concurrent executions by ignoring new starts while an
+instance is already running, and apply -ExecutionTimeLimit to each run.
+
+The script and its parent directories must be protected from untrusted changes.
+Complex arguments are passed directly to PowerShell using -EncodedCommand.
+
+If -ScheduleType is Manual, the task is created without a trigger and
+will only run when started manually (or by other tooling).
+
+Supports -WhatIf and -Confirm. If confirmation is declined (or -WhatIf is
+used), no task is registered.
+
+.OUTPUTS
+Microsoft.Management.Infrastructure.CimInstance
+A scheduled task object returned by Register-ScheduledTask when the task
+is registered. If ShouldProcess declines the action, no output is
+produced.
+
+.PARAMETER ScriptPath
+Path to an existing PowerShell script file. The path MUST exist or the
+function throws before making changes.
+
+.PARAMETER ScheduleType
+Selects how (or whether) the task is triggered.
+
+Valid values:
+- Startup: runs at system startup.
+- Daily: runs daily at -Time.
+- Weekly: runs weekly on -Day at -Time.
+- Hourly: repeats every hour starting shortly after creation time.
+- EveryMinute: repeats every minute starting shortly after creation time.
+- Manual: no trigger is created.
+
+.PARAMETER Time
+Time of day in HH:mm (24-hour) format. Required for Daily and Weekly.
+
+.PARAMETER Day
+One or more weekdays. Required for Weekly.
+
+.PARAMETER TaskPath
+Scheduled task folder path in Task Scheduler (for example '\enLogic\').
+Defaults to '\enLogic\'.
+
+.PARAMETER TaskName
+Scheduled task name. If omitted, a name is derived from the script file
+name.
+
+.PARAMETER ScriptArguments
+Command-line tokens passed to the script. Standalone -Name tokens are
+parameter names or switches; other tokens are literal argument values.
+For example: @('-Download', '-RebootAt', '06:14 and WeekDay=Sunday').
+Provide either -ScriptArguments or -RawArgumentsAvoidMe, not both.
+
+Elements MAY be $null. How the script receives $null depends on the
+invocation mode chosen by the function.
+
+.PARAMETER RawArgumentsAvoidMe
+A raw argument string appended to the invocation. Intended for advanced
+cases. Provide either -ScriptArguments or -RawArgumentsAvoidMe, not both.
+
+.PARAMETER ExecutionTimeLimit
+Maximum runtime allowed for each task invocation. Defaults to 2 hours.
+
+.PARAMETER StartItNow
+If set, the function attempts to start the task immediately after it is
+registered. If starting fails, the task remains created and an error is
+written.
+
+.EXAMPLE
+New-ScheduledTaskForPSScript -ScriptPath 'C:\Ops\Health.ps1' `
+  -ScheduleType Startup -TaskPath '\enLogic\'
+
+.EXAMPLE
+New-ScheduledTaskForPSScript -ScriptPath 'C:\Ops\Report.ps1' `
+  -ScheduleType Daily -Time '02:30' -TaskName 'Daily Report' `
+  -ScriptArguments @('Full','EU')
+
+.EXAMPLE
+New-ScheduledTaskForPSScript -ScriptPath 'C:\Ops\Cleanup.ps1' `
+  -ScheduleType Weekly -Day Monday,Thursday -Time '03:00' `
+  -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -StartItNow
+
+.EXAMPLE
+New-ScheduledTaskForPSScript -ScriptPath 'C:\Ops\OnDemand.ps1' `
+  -ScheduleType Manual -TaskName 'Run On Demand'
+
+.NOTES
+Registers the task to run as SYSTEM with highest privileges, and sets
+MultipleInstances to IgnoreNew.
+
+For Hourly and EveryMinute schedules, the first run is anchored to a
+start time shortly after the function is invoked (not aligned to clock
+boundaries).
+#>
   [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Generic')]
   param(
     [Parameter(Mandatory = $true)][string]$ScriptPath,
@@ -465,60 +598,45 @@ function New-ScheduledTaskForPSScript {
     throw "Use either -ScriptArguments (recommended) or -RawArgumentsAvoidMe (for advanced users), not both."
   }
 
-  $scriptFullName = (Resolve-Path -LiteralPath $ScriptPath -ErrorAction Stop).ProviderPath
+  $ScriptFullName = (Resolve-Path -LiteralPath $ScriptPath -ErrorAction Stop).ProviderPath
   $reason = $null
-  if (-not (Test-ProtectedFilePath -Path $scriptFullName -FailureReason ([ref]$reason))) {
-    throw "Refusing to schedule '$scriptFullName' as SYSTEM. $reason"
+  if (-not (Test-ProtectedFilePath -Path $ScriptFullName -FailureReason ([ref]$reason))) {
+    throw "Refusing to schedule '$ScriptFullName' as SYSTEM. $reason"
   }
-  $scriptFile = [IO.Path]::GetFileName($scriptFullName)
+  $scriptFile = [IO.Path]::GetFileName($ScriptFullName)
 
   if (-not $TaskName) { $TaskName = "Execute $scriptFile" }
-  $taskDescription = "Run script $scriptFullName"
+  $TaskDescription = "Run script $ScriptFullName"
 
   $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-  if (-not (Test-Path -LiteralPath $psExe)) {
-    throw "powershell.exe not found at expected path: $psExe"
-  }
+  if (-not (Test-Path -LiteralPath $psExe)) { throw "powershell.exe not found at expected path: $psExe" }
 
   $useEncodedCommand = $false
   $scriptUnsafePattern = '[\"`^&|<>()]'
   $argUnsafePattern = '[\s\"`^&|<>()]'
   $rawUnsafePattern = '[\"`^]'
 
-  if ($scriptFullName -match $scriptUnsafePattern) {
-    $useEncodedCommand = $true
-  }
+  if ($ScriptFullName -match $scriptUnsafePattern) { $useEncodedCommand = $true }
 
   if (-not $useEncodedCommand -and $ScriptArguments) {
-    foreach ($argument in $ScriptArguments) {
-      if ($null -ne $argument -and $argument -match $argUnsafePattern) {
-        $useEncodedCommand = $true
-        break
-      }
+    foreach ($a in $ScriptArguments) {
+      if ($null -ne $a -and $a -match $argUnsafePattern) { $useEncodedCommand = $true; break }
     }
   }
 
   if (-not $useEncodedCommand -and $RawArgumentsAvoidMe) {
-    if ($RawArgumentsAvoidMe -match $rawUnsafePattern) {
-      $useEncodedCommand = $true
-    }
+    if ($RawArgumentsAvoidMe -match $rawUnsafePattern) { $useEncodedCommand = $true }
   }
 
   if ($useEncodedCommand) {
-    $escapedScript = $scriptFullName.Replace("'", "''")
+    $escapedScript = $ScriptFullName.Replace("'", "''")
     if ($ScriptArguments) {
       $escapedArgs = @()
-      foreach ($argument in $ScriptArguments) {
-        if ($null -eq $argument) {
-          $escapedArgs += '$null'
-        }
+      foreach ($a in $ScriptArguments) {
+        if ($null -eq $a) { $escapedArgs += '$null' }
         # Parameter names must remain source tokens to bind as named arguments.
-        elseif ($argument -match '^-[\p{L}_?][\p{L}\p{Nd}_?-]*\z') {
-          $escapedArgs += $argument
-        }
-        else {
-          $escapedArgs += "'" + $argument.Replace("'", "''") + "'"
-        }
+        elseif ($a -match '^-[\p{L}_?][\p{L}\p{Nd}_?-]*\z') { $escapedArgs += $a }
+        else { $escapedArgs += "'" + $a.Replace("'", "''") + "'" }
       }
       $argLiteral = $escapedArgs -join ' '
       $code = "& '$escapedScript' $argLiteral"
@@ -531,74 +649,66 @@ function New-ScheduledTaskForPSScript {
     }
 
     $bytes = [System.Text.Encoding]::Unicode.GetBytes($code)
-    $encodedCommand = [Convert]::ToBase64String($bytes)
+    $enc = [Convert]::ToBase64String($bytes)
 
-    $action = New-ScheduledTaskAction -Execute $psExe -Argument "-NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encodedCommand" -ErrorAction Stop
+    $Action = New-ScheduledTaskAction -Execute $psExe -Argument "-NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc" -ErrorAction Stop
   }
   else {
-    $argumentParts = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptFullName)
-    if ($ScriptArguments) {
-      $argumentParts += $ScriptArguments
-    }
-    elseif ($RawArgumentsAvoidMe) {
-      $argumentParts += $RawArgumentsAvoidMe
-    }
+    $argParts = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptFullName)
+    if ($ScriptArguments) { $argParts += $ScriptArguments }
+    elseif ($RawArgumentsAvoidMe) { $argParts += $RawArgumentsAvoidMe }
 
-    $argumentString = Join-Win32CommandLine -ArgumentList $argumentParts
-    if ([string]::IsNullOrWhiteSpace($argumentString)) {
-      throw 'Internal error: produced empty argument string for task action.'
-    }
+    $argString = Join-Win32CommandLine -ArgumentList $argParts
+    if ([string]::IsNullOrWhiteSpace($argString)) { throw "Internal error: produced empty argument string for task action." }
 
-    $action = New-ScheduledTaskAction -Execute $psExe -Argument $argumentString -ErrorAction Stop
+    $Action = New-ScheduledTaskAction -Execute $psExe -Argument $argString -ErrorAction Stop
   }
 
-  if (-not $action) {
-    throw 'Internal error: Scheduled task action was not created.'
+  if (-not $Action) {
+    throw "Internal error: Scheduled task action was not created."
   }
 
-  $trigger = $null
+  $Trigger = $null
   switch ($ScheduleType) {
-    'Startup' { $trigger = New-ScheduledTaskTrigger -AtStartup }
-    'Daily' { $trigger = New-ScheduledTaskTrigger -Daily -At $Time }
-    'Weekly' { $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Day -At $Time }
+    'Startup' { $Trigger = New-ScheduledTaskTrigger -AtStartup }
+    'Daily' { $Trigger = New-ScheduledTaskTrigger -Daily  -At $Time }
+    'Weekly' { $Trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Day -At $Time }
     'Hourly' {
       $start = (Get-Date).AddMinutes(1)
-      $trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Hours 1)
+      $Trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Hours 1)
     }
     'EveryMinute' {
       $start = (Get-Date).AddMinutes(1)
-      $trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Minutes 1)
+      $Trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Minutes 1)
     }
-    'Manual' { $trigger = $null }
+    'Manual' { $Trigger = $null }
   }
+  # Note that in all repeating cases above we don't define $Trigger.Repetition.Duration
+  # so that the task repeats forever
 
-  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit $ExecutionTimeLimit
+  $Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 
-  if ($TaskPath.EndsWith('\')) {
-    $taskPathWithSlash = $TaskPath
-  }
-  else {
-    $taskPathWithSlash = $TaskPath + '\'
-  }
+  $Settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit $ExecutionTimeLimit
+
+  $taskPathWithSlash = if ($TaskPath.EndsWith('\')) { $TaskPath } else { $TaskPath + '\' }
   $targetDisplay = "$taskPathWithSlash$TaskName"
 
   $registerParams = @{
     TaskName    = $TaskName
     TaskPath    = $taskPathWithSlash
-    Action      = $action
-    Principal   = $principal
-    Settings    = $settings
-    Description = $taskDescription
+    Action      = $Action
+    Principal   = $Principal
+    Settings    = $Settings
+    Description = $TaskDescription
     Force       = $true
   }
-  if ($trigger) {
-    $registerParams['Trigger'] = $trigger
-  }
+  if ($Trigger) { $registerParams['Trigger'] = $Trigger }
 
-  if (-not $PSCmdlet.ShouldProcess($targetDisplay, 'Register scheduled task')) {
-    return
-  }
+  if (-not $PSCmdlet.ShouldProcess($targetDisplay, 'Register scheduled task')) { return }
 
   try {
     $registerParams | Format-Table | Out-String | Write-Host -ForegroundColor DarkGray
@@ -606,7 +716,6 @@ function New-ScheduledTaskForPSScript {
   catch {
     Write-Verbose ($registerParams | Out-String)
   }
-
   $task = Register-ScheduledTask @registerParams -ErrorAction Stop
 
   Write-Host "Success! Created Task: '$targetDisplay'" -ForegroundColor Green
@@ -614,20 +723,20 @@ function New-ScheduledTaskForPSScript {
   if ($StartItNow) {
     try {
       Start-ScheduledTask -TaskPath $taskPathWithSlash -TaskName $TaskName
-      Write-Host 'Task started immediately.' -ForegroundColor Cyan
+      Write-Host "Task started immediately." -ForegroundColor Cyan
     }
     catch {
       Write-Error "Task '$taskPathWithSlash$TaskName' was created but failed to start. Error: $_"
     }
   }
 
-  Write-Host ''
-  Write-Host 'To remove this task, run:' -ForegroundColor Yellow
+  Write-Host ""
+  Write-Host "To remove this task, run:" -ForegroundColor Yellow
   Write-Host "Unregister-ScheduledTask -TaskPath '$taskPathWithSlash' -TaskName '$TaskName' -Confirm:`$false"
 
-  return $task
+  $task
 }
-
+#endregion Generated functions
 
 function ConvertTo-GchHashtable {
   [CmdletBinding()]
@@ -684,7 +793,7 @@ function Get-GchInstallConfigTemplateText {
             To     = 'ops@contoso.com;admin@contoso.com'
         }
         'gch.psd1' = @{
-            AutomaticUpdates = $false
+            AutomaticUpdates = $true
             SendReports = 'Auto' # 'Never', 'Always', 'Auto'
             ShowAsPostponedWindowDays = 15
             IpsOfAllDCs = @('10.1.2.3', '10.1.2.4')
@@ -1540,7 +1649,7 @@ Moves a completed updater transcript from temp storage into the log folder.
       New-ProtectedDirectory -Path $LOG_DIR
     }
 
-    $timestampText = $script:UpdateTranscriptTimestamp.ToString('yyyy-MM-dd_HH.mm.ss')
+    $timestampText = $script:UpdateTranscriptTimestamp.ToString('yyyy-MM-dd_HH.mm.ss.fff')
     $script:UpdateTranscriptFinalPath = Join-Path $LOG_DIR ("Update-GetHealthCode-{0}.log" -f $timestampText)
     Move-Item -LiteralPath $script:UpdateTranscriptTempPath -Destination $script:UpdateTranscriptFinalPath -Force -ErrorAction Stop
   } catch {
@@ -1550,69 +1659,26 @@ Moves a completed updater transcript from temp storage into the log folder.
   }
 }
 
-function New-RandomTempDirectoryPath {
+function New-UpdateStagingDirectory {
 <#
 .SYNOPSIS
-Returns an unused "$TempRoot\<Name>.<N>" path where N is between 0 and 9999.
-.OUTPUTS
-System.String. A currently unused temporary directory path.
-#>
-  [CmdletBinding()]
-  param(
-    [Parameter(Mandatory)][string]$TempRoot,
-    [Parameter(Mandatory)][string]$Name
-  )
-
-  for ($attempt = 0; $attempt -lt 100; $attempt++) {
-    $suffix = Get-Random -Minimum 0 -Maximum 10000
-    $candidate = Join-Path $TempRoot ("{0}.{1}" -f $Name, $suffix)
-    if (-not (Test-Path -LiteralPath $candidate -ErrorAction SilentlyContinue)) {
-      return $candidate
-    }
-  }
-
-  throw "Could not find an available temporary directory matching '$Name.<N>' under '$TempRoot' after 100 attempts."
-}
-
-function New-EmptyTempDirectory {
-<#
-.SYNOPSIS
-Creates a reusable temporary directory and returns its full path.
+Creates a temporary directory owned by this update and returns its full path.
 .OUTPUTS
 System.String. The full path of the created directory under $env:TEMP.
 #>
   [CmdletBinding()]
-  param([string]$Name)
+  param()
 
   $tempRoot = $env:TEMP
   if ([string]::IsNullOrWhiteSpace($tempRoot)) {
     $tempRoot = [System.IO.Path]::GetTempPath()
   }
 
-  $tmdDir = Join-Path $tempRoot $Name
-  Write-Verbose "Preparing temporary directory '$tmdDir'"
-
-  if (Test-Path -LiteralPath $tmdDir) {
-    if (Test-Path -LiteralPath $tmdDir -PathType Container) {
-      Write-Verbose "Temporary directory already exists; clearing its contents: '$tmdDir'"
-      try {
-        Get-ChildItem -LiteralPath $tmdDir -Recurse -Force -ErrorAction Stop |
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-      } catch {
-        Write-Warning ("Could not clear temporary directory '{0}': {1}" -f $tmdDir, $_.Exception.Message)
-        $tmdDir = New-RandomTempDirectoryPath -TempRoot $tempRoot -Name $Name
-        Write-Verbose "Using alternate temporary directory '$tmdDir'"
-      }
-    } else {
-      Write-Verbose "A file already exists at '$tmdDir'; generating a unique directory name"
-      $tmdDir = New-RandomTempDirectoryPath -TempRoot $tempRoot -Name $Name
-      Write-Verbose "Using alternate temporary directory '$tmdDir'"
-    }
-  }
-
-  $null = New-Item -ItemType Directory -Path $tmdDir -Force
-  Write-Verbose "Temporary directory ready: '$tmdDir'"
-  return $tmdDir
+  # Windows PowerShell's .NET ZIP APIs can hit MAX_PATH with long temporary paths.
+  $path = Join-Path $tempRoot ('gch-' + [System.IO.Path]::GetRandomFileName())
+  $directory = New-Item -ItemType Directory -Path $path -ErrorAction Stop
+  Write-Verbose "Temporary directory ready: '$($directory.FullName)'"
+  return $directory.FullName
 }
 
 function Convert-GitHubRepoUrlToSlug {
@@ -2005,14 +2071,10 @@ System.Collections.Hashtable with keys RootPath and ZipPath.
   if ([string]::IsNullOrWhiteSpace($zipNameSafeTag)) { $zipNameSafeTag = 'untagged' }
 
   $zipPath = Join-Path $ZipCacheDir ("GetComputerHealth-release-{0}-{1}.zip" -f $zipNameSafeTag, $release.id)
-  $extractPath = Join-Path $TempPath 'latest-release'
+  $extractPath = Join-Path $TempPath 'zip'
 
   Write-Verbose "Release zip will be cached at '$zipPath'"
   Write-Verbose "Release zip will be extracted to '$extractPath'"
-
-  if (-not (Test-Path -LiteralPath $extractPath -PathType Container)) {
-    $null = New-Item -ItemType Directory -Path $extractPath -Force
-  }
 
   $headers = @{
     'User-Agent' = 'PowerShell'
@@ -2033,7 +2095,12 @@ System.Collections.Hashtable with keys RootPath and ZipPath.
 
     Write-Verbose "Downloading release zip from GitHub"
     Write-UpdateEvent "Downloading release zip from GitHub"
-    Invoke-WebRequest -Uri $Uri -OutFile $OutFile -Headers $Headers -UseBasicParsing -ErrorAction Stop
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+      Invoke-WebRequest -Uri $Uri -OutFile $OutFile -Headers $Headers -UseBasicParsing -ErrorAction Stop
+    } finally {
+      Write-UpdateTiming -Phase 'Release ZIP download' -Timer $timer
+    }
   }
 
   function Invoke-ExpandReleaseZip {
@@ -2043,54 +2110,40 @@ System.Collections.Hashtable with keys RootPath and ZipPath.
     )
 
     if (Test-Path -LiteralPath $DestinationPath -PathType Container) {
-      Get-ChildItem -LiteralPath $DestinationPath -Force -ErrorAction SilentlyContinue |
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    } else {
-      $null = New-Item -ItemType Directory -Path $DestinationPath -Force
+      Remove-Item -LiteralPath $DestinationPath -Recurse -Force -ErrorAction Stop
     }
 
     Write-Verbose "Expanding release zip '$LiteralZipPath'"
     Write-UpdateEvent "Expanding release zip '$LiteralZipPath'"
-    Expand-Archive -LiteralPath $LiteralZipPath -DestinationPath $DestinationPath -Force -ErrorAction Stop
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+      [System.IO.Compression.ZipFile]::ExtractToDirectory($LiteralZipPath, $DestinationPath)
+    } finally {
+      Write-UpdateTiming -Phase 'Release ZIP extraction' -Timer $timer
+    }
+
+    $root = Get-ChildItem -LiteralPath $DestinationPath -Directory -ErrorAction Stop | Select-Object -First 1
+    if (-not $root) {
+      throw 'Release zip extracted but no top-level folder was found.'
+    }
+    return $root
   }
 
   if ($ForceDownload -or (-not (Test-Path -LiteralPath $zipPath -PathType Leaf))) {
     Invoke-DownloadReleaseZip -Uri $release.zipball_url -OutFile $zipPath -Headers $headers
   } else {
     Write-Verbose "Reusing cached release zip '$zipPath'"
+    Write-UpdateEvent 'Release ZIP download skipped (cached ZIP)'
   }
 
-  $expanded = $false
-  $firstExpandError = $null
-
+  Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
   try {
-    Invoke-ExpandReleaseZip -LiteralZipPath $zipPath -DestinationPath $extractPath
-    $expanded = $true
+    $root = Invoke-ExpandReleaseZip -LiteralZipPath $zipPath -DestinationPath $extractPath
   } catch {
-    $firstExpandError = $_
     Write-Warning ("Cached or downloaded zip appears invalid: {0}" -f $_.Exception.Message)
-
-    try {
-      if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
-        Write-Warning "Deleting bad cached zip '$zipPath' and retrying download once"
-        Remove-Item -LiteralPath $zipPath -Force -ErrorAction Stop
-      }
-    } catch {
-      Write-Warning ("Failed to delete bad zip '{0}': {1}" -f $zipPath, $_.Exception.Message)
-    }
-
+    Write-Warning "Replacing bad cached zip '$zipPath' and retrying extraction once"
     Invoke-DownloadReleaseZip -Uri $release.zipball_url -OutFile $zipPath -Headers $headers
-    Invoke-ExpandReleaseZip -LiteralZipPath $zipPath -DestinationPath $extractPath
-    $expanded = $true
-  }
-
-  if (-not $expanded) {
-    throw $firstExpandError
-  }
-
-  $root = Get-ChildItem -LiteralPath $extractPath -Directory | Select-Object -First 1
-  if (-not $root) {
-    throw "Release zip extracted but no top-level folder was found."
+    $root = Invoke-ExpandReleaseZip -LiteralZipPath $zipPath -DestinationPath $extractPath
   }
 
   Write-Verbose "Extracted release root is '$($root.FullName)'"
@@ -2115,7 +2168,7 @@ Extracts a provided release zip into a temporary folder and returns extracted ro
     throw "Zip file not found: $ZipPath"
   }
 
-  $extractPath = Join-Path $TempPath 'provided-release'
+  $extractPath = Join-Path $TempPath 'zip'
   Write-Verbose "Provided zip will be extracted to '$extractPath'"
 
   if (-not (Test-Path $extractPath)) {
@@ -2124,7 +2177,12 @@ Extracts a provided release zip into a temporary folder and returns extracted ro
 
   Write-Verbose "Expanding provided zip '$ZipPath'"
   Write-UpdateEvent "Expanding release zip '$ZipPath'"
-  Expand-Archive -LiteralPath $ZipPath -DestinationPath $extractPath -Force
+  $timer = [System.Diagnostics.Stopwatch]::StartNew()
+  try {
+    Expand-Archive -LiteralPath $ZipPath -DestinationPath $extractPath -Force -ErrorAction Stop
+  } finally {
+    Write-UpdateTiming -Phase 'Release ZIP extraction' -Timer $timer
+  }
 
   $root = Get-ChildItem -LiteralPath $extractPath -Directory | Select-Object -First 1
   if (-not $root) {
@@ -2177,6 +2235,33 @@ Keeps only the latest N cached release zips.
   }
 }
 
+function Get-UpdateFileSha256 {
+  param([string]$Path)
+
+  $sha256 = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+      return [Convert]::ToBase64String($sha256.ComputeHash($stream))
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $sha256.Dispose()
+  }
+}
+
+function Copy-UpdateFile {
+  param([string]$Source, [string]$Destination, [System.Diagnostics.Stopwatch]$Timer)
+
+  $Timer.Start()
+  try {
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+  } finally {
+    $Timer.Stop()
+  }
+}
+
 function Replace-FileFromSource {
 <#
 .SYNOPSIS
@@ -2208,76 +2293,65 @@ $false - No change occurred or the operation failed.
     [Parameter(Mandatory=$true)][string]$FileName,
     [Parameter(Mandatory=$true)][string]$SourcePath,
     [Parameter(Mandatory=$true)][string]$DestinationPath,
-    [Parameter(Mandatory=$true)][string]$BackupPath
+    [Parameter(Mandatory=$true)][string]$BackupPath,
+    [Parameter(Mandatory=$true)][hashtable]$FileTimings
   )
 
-  $releaseFilePath = Join-Path $SourcePath $FileName
-  $finalPath       = Join-Path $DestinationPath $FileName
-  $finalDir        = Split-Path -Path $finalPath -Parent
-  $updated         = $false
-
   try {
-    if (-not (Test-Path -LiteralPath $releaseFilePath -PathType Leaf)) {
+    $releaseFile = [System.IO.FileInfo]::new([System.IO.Path]::Combine($SourcePath, $FileName))
+    $finalFile = [System.IO.FileInfo]::new([System.IO.Path]::Combine($DestinationPath, $FileName))
+    if (-not $releaseFile.Exists) {
       throw "Expected file not found in release zip: $FileName"
     }
 
-    $isDifferent = $true
-
-    if (Test-Path -LiteralPath $finalPath -PathType Leaf) {
-      $sourceSize = (Get-Item -LiteralPath $releaseFilePath -ErrorAction Stop).Length
-      $destSize = (Get-Item -LiteralPath $finalPath -ErrorAction Stop).Length
-
-      if ($sourceSize -eq $destSize) {
-        $newHash = (Get-FileHash -Path $releaseFilePath -Algorithm SHA256).Hash
-        $existingHash = $null
-
-        try {
-          $existingHash = (Get-FileHash -Path $finalPath -Algorithm SHA256).Hash
-        } catch {
-          Write-Warning "Failed computing existing hash for '$finalPath'; proceeding as different"
-          $existingHash = $null
-        }
-
-        if ($existingHash -ne $null -and $existingHash -eq $newHash) {
-          $isDifferent = $false
-        }
-      }
-    }
-
-    if ($isDifferent) {
-      if (Test-Path -LiteralPath $finalPath -PathType Leaf) {
-        $leaf       = Split-Path $finalPath -Leaf
-        $dateStr    = Get-Date -Format 'yyyyMMdd.hhmmss'
-        $backupFile = Join-Path $BackupPath ("{0}.{1}.bak" -f $leaf, $dateStr)
-
-        try {
-          Copy-Item -LiteralPath $finalPath -Destination $backupFile -Force -ErrorAction Stop
-          Write-Verbose "Per-file backup created: '$backupFile'"
-        } catch {
-          Write-Warning ("Failed to create per-file backup for {0}: {1}" -f $leaf, $_.Exception.Message)
-        }
-      }
-
+    $destinationExists = $finalFile.Exists
+    if ($destinationExists -and $releaseFile.Length -eq $finalFile.Length) {
+      $FileTimings.Sha256.Start()
       try {
-        if (-not (Test-Path -LiteralPath $finalDir -PathType Container)) {
-          New-ProtectedDirectory -Path $finalDir
+        $newHash = Get-UpdateFileSha256 -Path $releaseFile.FullName
+        $existingHash = $null
+        try {
+          $existingHash = Get-UpdateFileSha256 -Path $finalFile.FullName
+        } catch {
+          Write-Warning "Failed computing existing hash for '$($finalFile.FullName)'; proceeding as different"
         }
-        Copy-Item -LiteralPath $releaseFilePath -Destination $finalPath -Force -ErrorAction Stop
-        Write-Verbose "Updated '$finalPath'"
-        $updated = $true
-      } catch {
-        Write-Warning ("Failed to update {0}: {1}" -f $finalPath, $_.Exception.Message)
+      } finally {
+        $FileTimings.Sha256.Stop()
       }
-    } else {
-      Write-Verbose "No content change detected for '$FileName'"
-      $updated = $false
+
+      if ($newHash -ceq $existingHash) {
+        Write-Verbose "No content change detected for '$FileName'"
+        return $false
+      }
     }
   } catch {
     Write-Warning ("Failed to stage {0} from extracted release: {1}" -f $FileName, $_.Exception.Message)
-    $updated = $false
+    return $false
   }
 
-  return $updated
+  if ([System.IO.File]::Exists($finalFile.FullName)) {
+    $dateStr = Get-Date -Format 'yyyyMMdd.hhmmss'
+    $backupFile = Join-Path $BackupPath ("{0}.{1}.bak" -f $finalFile.Name, $dateStr)
+
+    try {
+      Copy-UpdateFile -Source $finalFile.FullName -Destination $backupFile -Timer $FileTimings.Backup
+      Write-Verbose "Per-file backup created: '$backupFile'"
+    } catch {
+      Write-Warning ("Failed to create per-file backup for {0}: {1}" -f $finalFile.Name, $_.Exception.Message)
+    }
+  }
+
+  try {
+    if (-not $finalFile.Directory.Exists) {
+      New-ProtectedDirectory -Path $finalFile.DirectoryName
+    }
+    Copy-UpdateFile -Source $releaseFile.FullName -Destination $finalFile.FullName -Timer $FileTimings.Copy
+    Write-Verbose "Updated '$($finalFile.FullName)'"
+    return $true
+  } catch {
+    Write-Warning ("Failed to update {0}: {1}" -f $finalFile.FullName, $_.Exception.Message)
+    return $false
+  }
 }
 
 function Install-ReleaseFilesFromSource {
@@ -2300,6 +2374,7 @@ $false - No files changed.
     [Parameter(Mandatory=$true)][string]$SourcePath,
     [Parameter(Mandatory=$true)][string]$DestinationPath,
     [Parameter(Mandatory=$true)][string]$BackupPath,
+    [Parameter(Mandatory=$true)][hashtable]$FileTimings,
     [string[]]$ExcludeRelativePaths = @()
   )
 
@@ -2326,7 +2401,7 @@ $false - No files changed.
       return
     }
 
-    if (Replace-FileFromSource -FileName $relativePath -SourcePath $sourceRootFullPath -DestinationPath $DestinationPath -BackupPath $BackupPath) {
+    if (Replace-FileFromSource -FileName $relativePath -SourcePath $sourceRootFullPath -DestinationPath $DestinationPath -BackupPath $BackupPath -FileTimings $FileTimings) {
       $changed = $true
     }
   }
@@ -2403,6 +2478,7 @@ if ($ScheduleDailyInvokationAt) {
 }
 
 Start-UpdateTranscript
+$ownedTempPath = $null
 try {
   $passNumber = $SelfRerunCount + 1
   $passLabel = "[pass $passNumber/2]"
@@ -2474,7 +2550,18 @@ try {
   $manualUpdateMarker = $null
   $manualUpdateFetchedAt = $null
   $versionToInstall = $null
-  if (-not $UpdateFromZip) {
+  if ($StagedRelease) {
+    if ($SelfRerunCount -ne 1 -or -not (Test-Path -LiteralPath $StagedRelease.RootPath -PathType Container)) {
+      throw 'The staged release is only available during the second update pass and must still exist.'
+    }
+    if ($UpdateFromZip) {
+      $manualUpdateMarker = [string]$StagedRelease.Marker
+      $manualUpdateFetchedAt = [string]$StagedRelease.ManualFetchedAt
+    } else {
+      $latestReleaseMarker = [string]$StagedRelease.Marker
+    }
+    $versionToInstall = Get-GetComputerHealthVersionFromMarker -Marker $StagedRelease.Marker
+  } elseif (-not $UpdateFromZip) {
     Write-Verbose "$passLabel Resolving latest release metadata (cache TTL $RELEASE_METADATA_CACHE_TTL_MINUTES minutes)"
     try {
       $latestRelease = Get-GetComputerHealthLatestRelease -RepositoryUrl $REPO_URL -CachePath $LATEST_RELEASE_METADATA_CACHE_PATH -CacheTtlMinutes $RELEASE_METADATA_CACHE_TTL_MINUTES -ForceRefresh:$ForceRefreshReleaseMetadata
@@ -2521,7 +2608,7 @@ try {
       return
     }
 
-    if ($Reinstall -and $storedReleaseMarker -and (Test-GetComputerHealthMarkerEquivalent -LeftMarker $storedReleaseMarker -RightMarker $latestReleaseMarker)) {
+    if (($SelfRerunCount -eq 0) -and $Reinstall -and $storedReleaseMarker -and (Test-GetComputerHealthMarkerEquivalent -LeftMarker $storedReleaseMarker -RightMarker $latestReleaseMarker)) {
       Write-Verbose "-Reinstall was specified; re-downloading current latest release"
     }
   } elseif ($manualUpdateMarker) {
@@ -2554,24 +2641,23 @@ try {
   }
 
   Write-Verbose "$passLabel Checking for code updates; local files will be backed up before replacement if needed"
-  $tmdDir = New-EmptyTempDirectory -Name "Update-GetHealthCode"
-  $releaseRoot = $null
-  $preparedZipPath = $null
-
   try {
-    if ($UpdateFromZip) {
-      Write-Verbose "$passLabel Updating from provided zip '$UpdateFromZip'"
-      Write-UpdateEvent "$passLabel Updating from provided zip '$UpdateFromZip'"
-      $preparedRelease = Expand-ReleaseFromZipFile -ZipPath $UpdateFromZip -TempPath $tmdDir
-      Keep-OnlyLatestReleaseZips -CacheDir $BAK_DIR -Pattern $MANUAL_ZIP_CACHE_PATTERN -KeepCount 4
+    if ($StagedRelease) {
+      $preparedRelease = $StagedRelease
+      Write-UpdateEvent "$passLabel Reusing staged release files (download and extraction skipped)"
     } else {
-      Write-Verbose "$passLabel Updating from latest GitHub release"
-      Write-UpdateEvent "$passLabel Updating from latest GitHub release"
-      if (-not $latestRelease) {
-        $latestRelease = Get-GetComputerHealthLatestRelease -RepositoryUrl $REPO_URL -CachePath $LATEST_RELEASE_METADATA_CACHE_PATH -CacheTtlMinutes $RELEASE_METADATA_CACHE_TTL_MINUTES -ForceRefresh:$ForceRefreshReleaseMetadata
+      $ownedTempPath = New-UpdateStagingDirectory
+      if ($UpdateFromZip) {
+        Write-Verbose "$passLabel Updating from provided zip '$UpdateFromZip'"
+        Write-UpdateEvent "$passLabel Updating from provided zip '$UpdateFromZip'"
+        $preparedRelease = Expand-ReleaseFromZipFile -ZipPath $UpdateFromZip -TempPath $ownedTempPath
+        Keep-OnlyLatestReleaseZips -CacheDir $BAK_DIR -Pattern $MANUAL_ZIP_CACHE_PATTERN -KeepCount 4
+      } else {
+        Write-Verbose "$passLabel Updating from latest GitHub release"
+        Write-UpdateEvent "$passLabel Updating from latest GitHub release"
+        $preparedRelease = Expand-GetComputerHealthLatestRelease -TempPath $ownedTempPath -ZipCacheDir $BAK_DIR -Release $latestRelease -ForceDownload:$Reinstall
+        Keep-OnlyLatestReleaseZips -CacheDir $BAK_DIR -Pattern $ZIP_CACHE_PATTERN -KeepCount 4
       }
-      $preparedRelease = Expand-GetComputerHealthLatestRelease -TempPath $tmdDir -ZipCacheDir $BAK_DIR -Release $latestRelease -ForceDownload:$Reinstall
-      Keep-OnlyLatestReleaseZips -CacheDir $BAK_DIR -Pattern $ZIP_CACHE_PATTERN -KeepCount 4
     }
     $releaseRoot = $preparedRelease.RootPath
     $preparedZipPath = $preparedRelease.ZipPath
@@ -2581,7 +2667,6 @@ try {
     throw "Unable to prepare release zip: $($_.Exception.Message)"
   }
 
-  $appliedUpdate = $false
   $diskFormatMigration = Invoke-DiskFormatMigrations -RootDir $ROOT_DIR -ReleaseRoot $releaseRoot -TargetCodeVersion $versionToInstall
   if ($diskFormatMigration.RanMigrations -and (-not [string]::IsNullOrWhiteSpace($diskFormatMigration.UpdaterPath))) {
     $currentUpdaterPath = Get-NormalizedFileSystemPath -Path $PSCommandPath
@@ -2597,27 +2682,35 @@ try {
       } else {
         Write-Verbose "$passLabel Running updater returned by disk format migration: '$migrationUpdaterPath'"
         Stop-UpdateTranscript
-        & $migrationUpdaterPath @PSBoundParameters
+        $migrationParameters = @{} + $PSBoundParameters
+        $migrationParameters.Remove('StagedRelease')
+        & $migrationUpdaterPath @migrationParameters
         return
       }
     }
   }
 
-  $updated = Replace-FileFromSource -FileName 'Update-GetHealthCode.ps1' -SourcePath $releaseRoot -DestinationPath $DEST_DIR -BackupPath $BAK_DIR
-  if ($updated) { $appliedUpdate = $true }
+  $fileTimings = @{
+    Sha256 = [System.Diagnostics.Stopwatch]::new()
+    Copy   = [System.Diagnostics.Stopwatch]::new()
+    Backup = [System.Diagnostics.Stopwatch]::new()
+  }
+  $fileReplacementTimer = [System.Diagnostics.Stopwatch]::StartNew()
+  $updated = Replace-FileFromSource -FileName 'Update-GetHealthCode.ps1' -SourcePath $releaseRoot -DestinationPath $DEST_DIR -BackupPath $BAK_DIR -FileTimings $fileTimings
+  $appliedUpdate = $updated
+  if (-not $updated) {
+    $appliedUpdate = Install-ReleaseFilesFromSource -SourcePath $releaseRoot -DestinationPath $DEST_DIR -BackupPath $BAK_DIR -FileTimings $fileTimings -ExcludeRelativePaths @('Update-GetHealthCode.ps1')
+  }
+  $fileReplacementTimer.Stop()
+  Write-UpdateTiming -Phase "$passLabel File replacement" -Timer $fileReplacementTimer
+  Write-UpdateTiming -Phase "$passLabel SHA-256" -Timer $fileTimings.Sha256
+  Write-UpdateTiming -Phase "$passLabel File copies" -Timer $fileTimings.Copy
+  Write-UpdateTiming -Phase "$passLabel Backups" -Timer $fileTimings.Backup
 
   if ($updated) {
     Write-Verbose "$passLabel This script updated itself"
     $zipName = if ($preparedZipPath) { Split-Path -Path $preparedZipPath -Leaf } else { '<unknown zip>' }
     Write-UpdateEvent "Applied GetComputerHealth update from zip '$zipName'"
-
-    if ($latestReleaseMarker) {
-      Write-Verbose "$passLabel Persisting installed release marker before self-rerun"
-      Set-GetComputerHealthInstalledReleaseMarker -CachePath $LATEST_RELEASE_METADATA_CACHE_PATH -Marker $latestReleaseMarker
-    } elseif ($manualUpdateMarker) {
-      Write-Verbose "$passLabel Persisting manual update marker before self-rerun"
-      Set-GetComputerHealthInstalledReleaseMarker -CachePath $LATEST_RELEASE_METADATA_CACHE_PATH -Marker $manualUpdateMarker -FetchedAt $manualUpdateFetchedAt
-    }
 
     if ($SelfRerunCount -ge 1) {
       Write-Verbose "$passLabel Self-rerun already performed once; skipping additional rerun"
@@ -2633,14 +2726,18 @@ try {
     if ($latestReleaseMarker) {
       $rerunParameters['PersistReleaseMarker'] = $latestReleaseMarker
     }
+    # Published releases may still ship an updater that only accepts the ZIP path.
+    if ((Get-Command -Name $rerunPath -CommandType ExternalScript).Parameters.ContainsKey('StagedRelease')) {
+      $preparedRelease['Marker'] = if ($UpdateFromZip) { $manualUpdateMarker } else { $latestReleaseMarker }
+      $preparedRelease['ManualFetchedAt'] = $manualUpdateFetchedAt
+      $rerunParameters['StagedRelease'] = $preparedRelease
+    }
 
     Write-Verbose "$passLabel Rerunning updated copy '$rerunPath' with one-time self-rerun guard"
     Stop-UpdateTranscript
     & $rerunPath @rerunParameters
     return
   }
-
-  if (Install-ReleaseFilesFromSource -SourcePath $releaseRoot -DestinationPath $DEST_DIR -BackupPath $BAK_DIR -ExcludeRelativePaths @('Update-GetHealthCode.ps1')) { $appliedUpdate = $true }
 
   if ($appliedUpdate) {
     $zipName = if ($preparedZipPath) { Split-Path -Path $preparedZipPath -Leaf } else { '<unknown zip>' }
@@ -2673,6 +2770,13 @@ try {
 
   Write-Verbose "Update-GetHealthCode completed"
 } finally {
+  if ($ownedTempPath) {
+    try {
+      Remove-Item -LiteralPath $ownedTempPath -Recurse -Force -ErrorAction Stop
+    } catch {
+      Write-Warning ("Failed to remove update staging directory '{0}': {1}" -f $ownedTempPath, $_.Exception.Message)
+    }
+  }
   Stop-UpdateTranscript
   Finalize-UpdateTranscript
 }
