@@ -637,7 +637,7 @@ function Get-PathProtectionSource {
     param([switch]$Health)
     # Transfer the already loaded checks to a worker or remote runspace.
     $names = 'Test-ProtectedFilePath','Assert-ProtectedFilePath','New-ProtectedDirectory'
-    if ($Health) { $names += 'Test-PrivilegedProcess','Assert-HealthScriptPath' }
+    if ($Health) { $names += 'Test-PrivilegedProcess','Assert-HealthScriptPath','Repair-GchITDirectory' }
     $definitions = foreach ($name in $names) {
         (Get-Command -CommandType Function -Name $name -ErrorAction Stop).ScriptBlock.Ast.Extent.Text
     }

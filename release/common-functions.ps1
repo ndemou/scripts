@@ -517,11 +517,160 @@ function Assert-HealthScriptPath {
     }
 }
 
+function Repair-GchITDirectory {
+    <#
+    .SYNOPSIS
+    Migrates the dedicated C:\IT administration tree to Administrators and SYSTEM.
+    .DESCRIPTION
+    Runs once per computer before a privileged GCH install or update. Saves
+    owner and DACL data outside the tree before the first change. A failed
+    attempt leaves the backup and no completion record, so it can be retried.
+    .PARAMETER InstallRoot
+    GCH installation directory, the parent of bin. Other locations are ignored.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$InstallRoot)
+
+    $ErrorActionPreference = 'Stop'
+    $tree = 'C:\IT'
+    $root = $InstallRoot.TrimEnd('\')
+    if (-not ($root.Equals($tree, [StringComparison]::OrdinalIgnoreCase) -or
+              $root.StartsWith("$tree\", [StringComparison]::OrdinalIgnoreCase))) { return }
+    if ([IO.Path]::GetFullPath($root) -cne $root -or $root.Substring(3) -match '[:/*?"<>|%]|[. ](\\|$)') {
+        throw "Refusing ambiguous installation path '$root'."
+    }
+    if (-not (Test-PrivilegedProcess)) { throw "Administrator rights are required for installation under $tree." }
+    Assert-ProtectedFilePath -Path ([IO.Path]::GetDirectoryName($tree)) -Directory
+    if (-not (Test-Path -LiteralPath $tree)) { New-ProtectedDirectory $tree }
+
+    $store = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GetComputerHealth-AclBackups'
+    New-ProtectedDirectory $store
+    $done = Join-Path $store 'IT-v9.complete'
+    if (Test-Path -LiteralPath $done) {
+        Assert-ProtectedFilePath $done
+        if (Test-ProtectedFilePath $tree -Directory) { return }
+        [IO.File]::Delete($done)
+    }
+
+    # Set permissions on the same handle that was checked for links. Do not
+    # recursively follow paths on the strength of an earlier directory listing.
+    if (-not ('GchAclMigration9' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using Microsoft.Win32.SafeHandles;
+
+public static class GchAclMigration9 {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Info {
+        public FileAttributes Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Modified;
+        public uint Volume, High, Low, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
+        uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle file, out Info info);
+    [DllImport("advapi32.dll")]
+    static extern int SetSecurityInfo(SafeFileHandle file, int type, uint parts,
+        byte[] owner, IntPtr group, byte[] dacl, IntPtr sacl);
+
+    static readonly RawSecurityDescriptor Folder =
+        new RawSecurityDescriptor("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)");
+    static readonly RawSecurityDescriptor FileAcl =
+        new RawSecurityDescriptor("O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)");
+    const AccessControlSections Sections = AccessControlSections.Owner | AccessControlSections.Access;
+
+    static RawSecurityDescriptor ReadAcl(FileSystemInfo item) {
+        FileSystemSecurity acl = item is DirectoryInfo
+            ? (FileSystemSecurity)((DirectoryInfo)item).GetAccessControl(Sections)
+            : ((FileInfo)item).GetAccessControl(Sections);
+        return new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0);
+    }
+
+    static void Visit(string path, Dictionary<string,ulong> inventory, StreamWriter backup) {
+        if (path.EndsWith(".") || path.EndsWith(" ") || Path.GetFullPath(path) != path)
+            throw new IOException("Ambiguous name: " + path);
+        bool dir = (File.GetAttributes(path) & FileAttributes.Directory) != 0;
+        // OPEN_REPARSE_POINT | BACKUP_SEMANTICS. Do not share delete access.
+        // MAXIMUM_ALLOWED on directories avoids implicit ACL propagation to children.
+        using (var h = CreateFile(path, dir ? 0x02000000u : 0x000e0080u, 3,
+                                  IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+            Info i;
+            if (h.IsInvalid || !GetFileInformationByHandle(h, out i))
+                throw Failure(path, Marshal.GetLastWin32Error());
+            if ((i.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                dir != ((i.Attributes & FileAttributes.Directory) != 0) || (!dir && i.Links != 1))
+                throw new IOException("Link or changed object: " + path);
+
+            var item = dir ? (FileSystemInfo)new DirectoryInfo(path) : new FileInfo(path);
+            ulong id = ((ulong)i.IndexHigh << 32) | i.IndexLow;
+            if (backup != null) {
+                inventory.Add(path, id);
+                backup.WriteLine(path + "\t" + ReadAcl(item).GetSddlForm(Sections));
+            } else {
+                ulong expected;
+                if (!inventory.TryGetValue(path, out expected) || expected != id)
+                    throw new IOException("Tree changed during repair: " + path);
+                var target = dir ? Folder : FileAcl;
+                var owner = new byte[target.Owner.BinaryLength];
+                var dacl = new byte[target.DiscretionaryAcl.BinaryLength];
+                target.Owner.GetBinaryForm(owner, 0);
+                target.DiscretionaryAcl.GetBinaryForm(dacl, 0);
+                // SE_FILE_OBJECT, protected DACL and owner.
+                int error = SetSecurityInfo(h, 1, 0x80000005, owner, IntPtr.Zero, dacl, IntPtr.Zero);
+                if (error != 0) throw Failure(path, error);
+                var after = ReadAcl(item);
+                var rules = after.DiscretionaryAcl;
+                var expectedRules = target.DiscretionaryAcl;
+                if (after.Owner != target.Owner || (after.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 ||
+                    rules == null || rules.Count != 2 ||
+                    !((rules[0] == expectedRules[0] && rules[1] == expectedRules[1]) ||
+                      (rules[0] == expectedRules[1] && rules[1] == expectedRules[0])))
+                    throw new IOException("ACL verification failed: " + path + " " + after.GetSddlForm(Sections));
+                inventory.Remove(path);
+            }
+            if (dir)
+                foreach (string child in Directory.GetFileSystemEntries(path)) Visit(child, inventory, backup);
+        }
+    }
+
+    static IOException Failure(string path, int code) {
+        return new IOException(path + " (Win32 " + code + "): " + new Win32Exception(code).Message);
+    }
+
+    public static int Apply(string path, string file) {
+        var entries = new Dictionary<string,ulong>(StringComparer.Ordinal);
+        using (var output = new StreamWriter(new FileStream(file, FileMode.CreateNew, FileAccess.Write)))
+            Visit(path, entries, output);
+        int count = entries.Count;
+        Visit(path, entries, null);
+        if (entries.Count != 0) throw new IOException("Tree changed during repair.");
+        return count;
+    }
+}
+'@
+    }
+    $backup = Join-Path $store ("IT-{0}.tsv" -f [guid]::NewGuid())
+    Write-Host "Securing $tree for Administrators and SYSTEM. Owner and DACL backup: $backup"
+    $count = [GchAclMigration9]::Apply($tree, $backup)
+    Assert-ProtectedFilePath $tree -Directory
+    $record = [IO.File]::Open($done, 'CreateNew', 'Write', 'None')
+    $record.Dispose()
+    Write-Host "Verified permissions on $count objects under $tree."
+}
+
 function Get-PathProtectionSource {
     param([switch]$Health)
     # Transfer the already loaded checks to a worker or remote runspace.
     $names = 'Test-ProtectedFilePath','Assert-ProtectedFilePath','New-ProtectedDirectory'
-    if ($Health) { $names += 'Test-PrivilegedProcess','Assert-HealthScriptPath' }
+    if ($Health) { $names += 'Test-PrivilegedProcess','Assert-HealthScriptPath','Repair-GchITDirectory' }
     $definitions = foreach ($name in $names) {
         (Get-Command -CommandType Function -Name $name -ErrorAction Stop).ScriptBlock.Ast.Extent.Text
     }

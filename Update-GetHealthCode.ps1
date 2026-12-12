@@ -779,6 +779,155 @@ function Assert-HealthScriptPath {
         Assert-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $healthVerifiedPaths
     }
 }
+
+function Repair-GchITDirectory {
+    <#
+    .SYNOPSIS
+    Migrates the dedicated C:\IT administration tree to Administrators and SYSTEM.
+    .DESCRIPTION
+    Runs once per computer before a privileged GCH install or update. Saves
+    owner and DACL data outside the tree before the first change. A failed
+    attempt leaves the backup and no completion record, so it can be retried.
+    .PARAMETER InstallRoot
+    GCH installation directory, the parent of bin. Other locations are ignored.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$InstallRoot)
+
+    $ErrorActionPreference = 'Stop'
+    $tree = 'C:\IT'
+    $root = $InstallRoot.TrimEnd('\')
+    if (-not ($root.Equals($tree, [StringComparison]::OrdinalIgnoreCase) -or
+              $root.StartsWith("$tree\", [StringComparison]::OrdinalIgnoreCase))) { return }
+    if ([IO.Path]::GetFullPath($root) -cne $root -or $root.Substring(3) -match '[:/*?"<>|%]|[. ](\\|$)') {
+        throw "Refusing ambiguous installation path '$root'."
+    }
+    if (-not (Test-PrivilegedProcess)) { throw "Administrator rights are required for installation under $tree." }
+    Assert-ProtectedFilePath -Path ([IO.Path]::GetDirectoryName($tree)) -Directory
+    if (-not (Test-Path -LiteralPath $tree)) { New-ProtectedDirectory $tree }
+
+    $store = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GetComputerHealth-AclBackups'
+    New-ProtectedDirectory $store
+    $done = Join-Path $store 'IT-v9.complete'
+    if (Test-Path -LiteralPath $done) {
+        Assert-ProtectedFilePath $done
+        if (Test-ProtectedFilePath $tree -Directory) { return }
+        [IO.File]::Delete($done)
+    }
+
+    # Set permissions on the same handle that was checked for links. Do not
+    # recursively follow paths on the strength of an earlier directory listing.
+    if (-not ('GchAclMigration9' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using Microsoft.Win32.SafeHandles;
+
+public static class GchAclMigration9 {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Info {
+        public FileAttributes Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Modified;
+        public uint Volume, High, Low, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
+        uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle file, out Info info);
+    [DllImport("advapi32.dll")]
+    static extern int SetSecurityInfo(SafeFileHandle file, int type, uint parts,
+        byte[] owner, IntPtr group, byte[] dacl, IntPtr sacl);
+
+    static readonly RawSecurityDescriptor Folder =
+        new RawSecurityDescriptor("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)");
+    static readonly RawSecurityDescriptor FileAcl =
+        new RawSecurityDescriptor("O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)");
+    const AccessControlSections Sections = AccessControlSections.Owner | AccessControlSections.Access;
+
+    static RawSecurityDescriptor ReadAcl(FileSystemInfo item) {
+        FileSystemSecurity acl = item is DirectoryInfo
+            ? (FileSystemSecurity)((DirectoryInfo)item).GetAccessControl(Sections)
+            : ((FileInfo)item).GetAccessControl(Sections);
+        return new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0);
+    }
+
+    static void Visit(string path, Dictionary<string,ulong> inventory, StreamWriter backup) {
+        if (path.EndsWith(".") || path.EndsWith(" ") || Path.GetFullPath(path) != path)
+            throw new IOException("Ambiguous name: " + path);
+        bool dir = (File.GetAttributes(path) & FileAttributes.Directory) != 0;
+        // OPEN_REPARSE_POINT | BACKUP_SEMANTICS. Do not share delete access.
+        // MAXIMUM_ALLOWED on directories avoids implicit ACL propagation to children.
+        using (var h = CreateFile(path, dir ? 0x02000000u : 0x000e0080u, 3,
+                                  IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+            Info i;
+            if (h.IsInvalid || !GetFileInformationByHandle(h, out i))
+                throw Failure(path, Marshal.GetLastWin32Error());
+            if ((i.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                dir != ((i.Attributes & FileAttributes.Directory) != 0) || (!dir && i.Links != 1))
+                throw new IOException("Link or changed object: " + path);
+
+            var item = dir ? (FileSystemInfo)new DirectoryInfo(path) : new FileInfo(path);
+            ulong id = ((ulong)i.IndexHigh << 32) | i.IndexLow;
+            if (backup != null) {
+                inventory.Add(path, id);
+                backup.WriteLine(path + "\t" + ReadAcl(item).GetSddlForm(Sections));
+            } else {
+                ulong expected;
+                if (!inventory.TryGetValue(path, out expected) || expected != id)
+                    throw new IOException("Tree changed during repair: " + path);
+                var target = dir ? Folder : FileAcl;
+                var owner = new byte[target.Owner.BinaryLength];
+                var dacl = new byte[target.DiscretionaryAcl.BinaryLength];
+                target.Owner.GetBinaryForm(owner, 0);
+                target.DiscretionaryAcl.GetBinaryForm(dacl, 0);
+                // SE_FILE_OBJECT, protected DACL and owner.
+                int error = SetSecurityInfo(h, 1, 0x80000005, owner, IntPtr.Zero, dacl, IntPtr.Zero);
+                if (error != 0) throw Failure(path, error);
+                var after = ReadAcl(item);
+                var rules = after.DiscretionaryAcl;
+                var expectedRules = target.DiscretionaryAcl;
+                if (after.Owner != target.Owner || (after.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 ||
+                    rules == null || rules.Count != 2 ||
+                    !((rules[0] == expectedRules[0] && rules[1] == expectedRules[1]) ||
+                      (rules[0] == expectedRules[1] && rules[1] == expectedRules[0])))
+                    throw new IOException("ACL verification failed: " + path + " " + after.GetSddlForm(Sections));
+                inventory.Remove(path);
+            }
+            if (dir)
+                foreach (string child in Directory.GetFileSystemEntries(path)) Visit(child, inventory, backup);
+        }
+    }
+
+    static IOException Failure(string path, int code) {
+        return new IOException(path + " (Win32 " + code + "): " + new Win32Exception(code).Message);
+    }
+
+    public static int Apply(string path, string file) {
+        var entries = new Dictionary<string,ulong>(StringComparer.Ordinal);
+        using (var output = new StreamWriter(new FileStream(file, FileMode.CreateNew, FileAccess.Write)))
+            Visit(path, entries, output);
+        int count = entries.Count;
+        Visit(path, entries, null);
+        if (entries.Count != 0) throw new IOException("Tree changed during repair.");
+        return count;
+    }
+}
+'@
+    }
+    $backup = Join-Path $store ("IT-{0}.tsv" -f [guid]::NewGuid())
+    Write-Host "Securing $tree for Administrators and SYSTEM. Owner and DACL backup: $backup"
+    $count = [GchAclMigration9]::Apply($tree, $backup)
+    Assert-ProtectedFilePath $tree -Directory
+    $record = [IO.File]::Open($done, 'CreateNew', 'Write', 'None')
+    $record.Dispose()
+    Write-Host "Verified permissions on $count objects under $tree."
+}
 #endregion Generated functions
 
 function ConvertTo-GchHashtable {
@@ -2187,6 +2336,43 @@ System.Collections.Hashtable with keys RootPath and ZipPath.
   }
 }
 
+function Expand-LegacyUpdateStage {
+  # 8.18 extracted into the account's TEMP. Rebuild under the protected cache
+  # without copying code or accepting a download URL from the legacy stage.
+  [CmdletBinding()]
+  param([hashtable]$Stage, [string]$TempPath, [string]$ZipCacheDir, [string]$ManualZip)
+
+  $ErrorActionPreference = 'Stop'
+  if ($ManualZip) {
+    if ($Stage.Marker -notmatch '^manual-zip\|v?\d+\.\d+\.\d+\|([0-9a-f]{64})$') {
+      throw 'Invalid manual release marker.'
+    }
+    $digest = $Matches[1]
+    $zip = Join-Path $TempPath 'release.zip'
+    [IO.File]::Copy($ManualZip, $zip)
+    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $digest) {
+      throw 'Release archive SHA-256 mismatch during protected restaging.'
+    }
+    $prepared = Expand-ReleaseFromZipFile -ZipPath $zip -TempPath $TempPath
+  } else {
+    if ($Stage.Marker -notmatch '^ndemou/GetComputerHealth\|(v\d+\.\d+\.\d+)\|(\d+)$') {
+      throw 'Cannot identify the legacy release. Supply a trusted release ZIP.'
+    }
+    $release = @{
+      tag_name = $Matches[1]
+      id = $Matches[2]
+      zipball_url = "https://api.github.com/repos/ndemou/GetComputerHealth/zipball/$($Matches[1])"
+    }
+    $prepared = Expand-GetComputerHealthLatestRelease -Release $release -TempPath $TempPath -ZipCacheDir $ZipCacheDir -ForceDownload
+  }
+
+  $updater = Join-Path $prepared.RootPath 'Update-GetHealthCode.ps1'
+  if ((Get-UpdateFileSha256 $updater) -cne (Get-UpdateFileSha256 $PSCommandPath)) {
+    throw 'The downloaded package does not match the running updater.'
+  }
+  return $prepared
+}
+
 function Expand-ReleaseFromZipFile {
 <#.SYNOPSIS
 Extracts a provided release zip into a temporary folder and returns extracted root path.
@@ -2315,12 +2501,12 @@ replaced with the source file and the function returns $true. When replacing
 an existing file, the function attempts to copy the prior file to BackupPath
 with a timestamped `.bak` filename; backup failures do not prevent the update.
 
-Warnings are emitted on copy or update failures.
+Copy or update failures abort the update before the installed marker advances.
 
 .OUTPUTS
 System.Boolean
 $true  - DestinationPath\FileName was created or replaced.
-$false - No change occurred or the operation failed.
+$false - The files are identical.
 #>
   [CmdletBinding()]
   param (
@@ -2366,8 +2552,7 @@ $false - No change occurred or the operation failed.
       }
     }
   } catch {
-    Write-Warning ("Failed to stage {0} from extracted release: {1}" -f $FileName, $_.Exception.Message)
-    return $false
+    throw "Failed to stage $FileName from extracted release: $($_.Exception.Message)"
   }
 
   if ([System.IO.File]::Exists($finalFile.FullName)) {
@@ -2385,8 +2570,7 @@ $false - No change occurred or the operation failed.
   try {
     Copy-UpdateFile -Source $releaseFile.FullName -Destination $finalFile.FullName -Timer $FileTimings.Copy
   } catch {
-    Write-Warning ("Failed to update {0}: {1}" -f $finalFile.FullName, $_.Exception.Message)
-    return $false
+    throw "Failed to update $($finalFile.FullName): $($_.Exception.Message)"
   }
   if ($null -ne $healthVerifiedPaths) { [void]$healthVerifiedPaths.Remove("F|$($finalFile.FullName)") }
   Assert-HealthScriptPath $finalFile.FullName
@@ -2506,6 +2690,8 @@ $CFG_DIR  = Join-Path $ROOT_DIR 'config'
 $LOG_DIR  = Join-Path $ROOT_DIR 'log'
 $GCH_CONFIG_PATH = Join-Path $CFG_DIR 'gch.psd1'
 $LATEST_RELEASE_METADATA_CACHE_PATH = Join-Path $CFG_DIR 'Get-ComputerHealth-latest-release-meta.json'
+
+Repair-GchITDirectory -InstallRoot $ROOT_DIR
 
 if ($ScheduleDailyInvokationAt) {
   $invokeScriptPath = Join-Path $DEST_DIR 'Invoke-GetComputerHealth.ps1'
@@ -2676,7 +2862,12 @@ try {
 
   Write-Verbose "$passLabel Checking for code updates; local files will be backed up before replacement if needed"
   try {
-    if ($StagedRelease) {
+    if ($StagedRelease -and $null -ne $healthVerifiedPaths -and
+        -not $StagedRelease.RootPath.StartsWith("$BAK_DIR\", [StringComparison]::OrdinalIgnoreCase)) {
+      Write-UpdateEvent "$passLabel Rebuilding legacy staging in the protected cache"
+      $ownedTempPath = New-UpdateStagingDirectory -Parent $BAK_DIR
+      $preparedRelease = Expand-LegacyUpdateStage -Stage $StagedRelease -TempPath $ownedTempPath -ZipCacheDir $BAK_DIR -ManualZip $UpdateFromZip
+    } elseif ($StagedRelease) {
       $preparedRelease = $StagedRelease
       Write-UpdateEvent "$passLabel Reusing staged release files (download and extraction skipped)"
     } else {

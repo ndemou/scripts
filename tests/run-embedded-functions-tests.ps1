@@ -35,7 +35,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $scripts
   }
   Copy-Item -LiteralPath $mirror -Destination $original
-  foreach ($name in 'Get-ComputerHealth.ps1', 'Invoke-GetComputerHealth.ps1') {
+  $null = New-Item -ItemType Directory -Path (Join-Path $health 'disk-format-migrations')
+  foreach ($name in 'Get-ComputerHealth.ps1', 'Invoke-GetComputerHealth.ps1', 'install.ps1', 'disk-format-migrations\migrate-to-version-9.ps1') {
     $target = Join-Path $health $name
     [IO.File]::WriteAllText($target, "#region Generated from scripts/release/common-functions.ps1 - do not edit`n#endregion Generated functions`n")
   }

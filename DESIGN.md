@@ -33,8 +33,8 @@ downloads in `scripts` and the authoritative updater in GetComputerHealth.
 
 The sync tool reads top-level function definitions with the PowerShell parser.
 It never invokes the scripts. It prepares the generated regions in the
-standalone scripts and the GetComputerHealth launcher, checker and updater,
-then uses that updated file for the mirror in the same pass. It validates all
+standalone scripts and the GetComputerHealth launcher, checker, updater,
+installer and version 9 migration. It then mirrors the updater and validates all
 targets before writing. A missing or duplicate region stops the update.
 
 To add a consumer, register its required functions and dependencies in the
@@ -51,7 +51,7 @@ Keep comment-based help inside each shared function so it travels with it.
 - `release/Publish-NewRelease.ps1` runs the read-only check before tests or
   index generation. It fails on drift in any region or the whole updater mirror.
 - GetComputerHealth's `scripts/release/New-GetComputerHealthRelease.ps1` runs
-  `-Check -UpdaterOnly` on all three GetComputerHealth scripts before bumping the version, even with
+  `-Check -UpdaterOnly` on all GetComputerHealth targets before bumping the version, even with
   `-SkipTests`. The upstream release can proceed independently of publication
   of the mirror. Pass `-ScriptsRepoRoot <path>` for another checkout location.
 - Both checks use the local checkout contents. Select the revisions you intend

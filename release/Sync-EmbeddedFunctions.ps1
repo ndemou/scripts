@@ -59,9 +59,12 @@ if (-not (Test-Path -LiteralPath $upstreamPath -PathType Leaf)) {
 $authoritative = (Resolve-Path -LiteralPath $upstreamPath).ProviderPath
 $mirror = Join-Path $root $updater
 if ($authoritative -eq $mirror) { throw 'GetComputerHealthRoot must point to a separate checkout.' }
-$targets[$authoritative] = $scheduledTasks + 'Test-PrivilegedProcess' + 'Assert-HealthScriptPath'
+$repair = $directories + 'Test-PrivilegedProcess' + 'Repair-GchITDirectory'
+$targets[$authoritative] = $scheduledTasks + 'Test-PrivilegedProcess' + 'Assert-HealthScriptPath' + 'Repair-GchITDirectory'
+$targets[(Join-Path $GetComputerHealthRoot 'disk-format-migrations\migrate-to-version-9.ps1')] = $repair
+$targets[(Join-Path $GetComputerHealthRoot 'install.ps1')] = $repair
 $targets[(Join-Path $GetComputerHealthRoot 'Get-ComputerHealth.ps1')] = $health
-$targets[(Join-Path $GetComputerHealthRoot 'Invoke-GetComputerHealth.ps1')] = $health + 'New-ProtectedDirectory' + 'Get-PathProtectionSource'
+$targets[(Join-Path $GetComputerHealthRoot 'Invoke-GetComputerHealth.ps1')] = $health + 'New-ProtectedDirectory' + 'Repair-GchITDirectory' + 'Get-PathProtectionSource'
 if (-not $UpdaterOnly) {
   $targets[(Join-Path $root 'helpers-processes.ps1')] = $scheduledTasks + 'Get-PathProtectionSource'
   $targets[(Join-Path $root 'helpers-files.ps1')] = $downloads
