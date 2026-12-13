@@ -200,6 +200,9 @@ function Test-ProtectedFilePath {
     Receives the path with an untrusted owner or unsafe permissions.
     .PARAMETER Directory
     Check an existing directory and its ancestors instead of a file.
+    .PARAMETER ForChildDirectory
+    Check the parent for a directory repair or exclusive creation. Only a
+    drive root has different rights in this role. Never validates the child.
     .PARAMETER VerifiedPaths
     Optional case-sensitive cache for one read-only pass on one computer.
     Start empty and discard it after installing or replacing files.
@@ -213,6 +216,7 @@ function Test-ProtectedFilePath {
         [ref]$FailureReason,
         [ref]$AclFailurePath,
         [switch]$Directory,
+        [switch]$ForChildDirectory,
         [Collections.Generic.HashSet[string]]$VerifiedPaths
     )
 
@@ -248,9 +252,12 @@ function Test-ProtectedFilePath {
         }
 
         $root = [IO.Path]::GetPathRoot($Path)
-        # Never share results across different trust policies.
+        # At a drive root, creating siblings cannot replace a directory we
+        # validate separately. Never reuse that check for the root or a direct file.
+        $aboveDirectory = $parts.Count -gt 1 -or ($Directory -and ($parts.Count -gt 0 -or $ForChildDirectory))
+        $rootKey = if ($aboveDirectory) { "A|$root" } else { "D|$root" }
         if ($AdditionalTrustedSids) { $VerifiedPaths = $null }
-        if ($null -eq $VerifiedPaths -or -not $VerifiedPaths.Contains("D|$root")) {
+        if ($null -eq $VerifiedPaths -or -not $VerifiedPaths.Contains($rootKey)) {
             $letter = $root.Substring(0,2)
             $volumes = @(Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'")
             if ($volumes.Count -ne 1 -or $volumes[0].DriveType -ne 3 -or $volumes[0].FileSystem -ne 'NTFS') {
@@ -296,7 +303,7 @@ public static class ProtectedFilePathNative {
         for ($i = 0; $i -le $parts.Count; $i++) {
             $isFile = -not $Directory -and $i -eq $parts.Count
             if ($i -gt 0) { $current = [IO.Path]::Combine($current,$parts[$i-1]) }
-            $key = if ($isFile) { "F|$current" } else { "D|$current" }
+            $key = if ($isFile) { "F|$current" } elseif ($i -eq 0) { $rootKey } else { "D|$current" }
             if ($null -ne $VerifiedPaths -and $VerifiedPaths.Contains($key)) { continue }
             $attributes = [IO.File]::GetAttributes($current)
 
@@ -323,7 +330,7 @@ public static class ProtectedFilePathNative {
             }
 
             $allowedMask = $readOnlyMask
-            if ($current -eq $root) { $allowedMask = $allowedMask -bor 0x4 }
+            if ($i -eq 0 -and $aboveDirectory) { $allowedMask = $allowedMask -bor 0x6 }
 
             foreach ($ace in $sd.DiscretionaryAcl) {
                 # Check the whole policy even if only an Interactive allow
@@ -336,7 +343,6 @@ public static class ProtectedFilePathNative {
                     }
                     break
                 }
-                if ($ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly)) { continue }
                 if ($ace -isnot [Security.AccessControl.CommonAce]) {
                     throw "Unsupported ACL entry in '$current': $($ace.AceType)"
                 }
@@ -345,6 +351,7 @@ public static class ProtectedFilePathNative {
                     throw "Unexpected ACL entry in '$current': $($ace.AceType)"
                 }
 
+                if ($ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly)) { continue }
                 $sid = $ace.SecurityIdentifier.Value
                 if ($sid -in $trustedSids) { continue }
 
@@ -376,10 +383,11 @@ function Assert-ProtectedFilePath {
     param(
         [Parameter(Mandatory)][string]$Path,
         [switch]$Directory,
-        [Collections.Generic.HashSet[string]]$VerifiedPaths
+        [Collections.Generic.HashSet[string]]$VerifiedPaths,
+        [switch]$ForChildDirectory
     )
     $reason = $null
-    if (-not (Test-ProtectedFilePath -Path $Path -Directory:$Directory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
+    if (-not (Test-ProtectedFilePath -Path $Path -Directory:$Directory -ForChildDirectory:$ForChildDirectory -VerifiedPaths $VerifiedPaths -FailureReason ([ref]$reason))) {
         throw "Cannot use '$Path'. $reason"
     }
 }
@@ -387,30 +395,76 @@ function Assert-ProtectedFilePath {
 function New-ProtectedDirectory {
     <#
     .SYNOPSIS
-    Creates missing directories with administrator and SYSTEM access only.
+    Creates missing directories with administrator and SYSTEM access.
+    Preserves filtered administrator browsing under a matching parent.
     Checks existing directories without changing their permissions.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Path,
-        [Collections.Generic.HashSet[string]]$VerifiedPaths
+        [Collections.Generic.HashSet[string]]$VerifiedPaths,
+        [switch]$RequireNew
     )
 
     $ErrorActionPreference = 'Stop'
-    if ($Path -notmatch '^[A-Za-z]:\\') { throw "Expected an absolute local path: $Path" }
+    if ($Path.Length -gt 3) { $Path = $Path.TrimEnd('\') }
+    if ($Path -notmatch '^[A-Za-z]:\\' -or $Path.Substring(3) -match '[:/"<>|?*%\x00-\x1f]|[. ](\\|$)' -or
+        [IO.Path]::GetFullPath($Path) -ne $Path) {
+        throw "Expected a canonical absolute local path: $Path"
+    }
     $directory = [IO.DirectoryInfo]::new($Path)
-    if (-not $directory.Exists) {
+    if ($RequireNew -or -not $directory.Exists) {
         if (-not $directory.Parent) { throw "Cannot create drive root '$Path'." }
-        New-ProtectedDirectory -Path $directory.Parent.FullName -VerifiedPaths $VerifiedPaths
+        if ($directory.Parent.Parent) {
+            New-ProtectedDirectory -Path $directory.Parent.FullName -VerifiedPaths $VerifiedPaths
+        } else {
+            Assert-ProtectedFilePath -Path $directory.Parent.FullName -Directory -ForChildDirectory -VerifiedPaths $VerifiedPaths
+        }
 
         # Set the protected DACL at creation, before writing anything inside.
         $acl = [Security.AccessControl.DirectorySecurity]::new()
-        $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
-        if ($PSVersionTable.PSEdition -eq 'Core') {
-            [IO.FileSystemAclExtensions]::Create($directory, $acl)
+        $parentAcl = Get-Acl -LiteralPath $directory.Parent.FullName
+        $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($parentAcl.GetSecurityDescriptorBinaryForm(), 0)
+        if (Test-AdminReadAcl $descriptor -Directory) {
+            $acl.SetSecurityDescriptorSddlForm((Get-AdminReadDescriptor -Directory).GetSddlForm('Owner,Access'))
         } else {
-            $directory.Create($acl)
+            $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
         }
+        # DirectoryInfo.Create silently accepts a concurrent creator. Create
+        # only this leaf, with its ACL, and fail even on ERROR_ALREADY_EXISTS.
+        if (-not ('ProtectedDirectoryNative' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class ProtectedDirectoryNative {
+    [StructLayout(LayoutKind.Sequential)]
+    struct SecurityAttributes {
+        public int Length;
+        public IntPtr Descriptor;
+        public int InheritHandle;
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
+    static extern bool CreateDirectoryW(string path, ref SecurityAttributes attributes);
+
+    public static void Create(string path, byte[] descriptor) {
+        var pinned = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+        try {
+            var attributes = new SecurityAttributes {
+                Length = Marshal.SizeOf(typeof(SecurityAttributes)),
+                Descriptor = pinned.AddrOfPinnedObject()
+            };
+            if (!CreateDirectoryW(path, ref attributes)) {
+                int code = Marshal.GetLastWin32Error();
+                throw new Win32Exception(code, path + " (Win32 " + code + "): " + new Win32Exception(code).Message);
+            }
+        } finally { pinned.Free(); }
+    }
+}
+'@
+        }
+        [ProtectedDirectoryNative]::Create($directory.FullName, $acl.GetSecurityDescriptorBinaryForm())
+        if ($null -ne $VerifiedPaths) { [void]$VerifiedPaths.Remove("D|$($directory.FullName)") }
     }
 
     $reason = $null
@@ -700,7 +754,10 @@ function Get-PathProtectionSource {
     param([switch]$Health)
     # Transfer the already loaded checks to a worker or remote runspace.
     $names = 'Get-AdminReadDescriptor','Test-AdminReadAcl','Format-FileAccessMask','Test-ProtectedFilePath','Assert-ProtectedFilePath','New-ProtectedDirectory'
-    if ($Health) { $names += 'Test-PrivilegedProcess','Assert-HealthScriptPath','Initialize-GchAclNative','Repair-GchITDirectory' }
+    if ($Health) {
+        $names += 'Test-PrivilegedProcess','Assert-HealthScriptPath','Initialize-GchAclNative','Get-GchAclState',
+            'Save-GchAclBackup','Invoke-PathSecurityPlan','Repair-GchITDirectory'
+    }
     $definitions = foreach ($name in $names) {
         (Get-Command -CommandType Function -Name $name -ErrorAction Stop).ScriptBlock.Ast.Extent.Text
     }

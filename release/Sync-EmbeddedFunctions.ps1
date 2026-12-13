@@ -59,14 +59,15 @@ if (-not (Test-Path -LiteralPath $upstreamPath -PathType Leaf)) {
 $authoritative = (Resolve-Path -LiteralPath $upstreamPath).ProviderPath
 $mirror = Join-Path $root $updater
 if ($authoritative -eq $mirror) { throw 'GetComputerHealthRoot must point to a separate checkout.' }
-$aclTools = @('Test-PrivilegedProcess', 'Initialize-GchAclNative')
+$aclPlan = @('Initialize-GchAclNative','Get-GchAclState','Save-GchAclBackup','Invoke-PathSecurityPlan')
+$aclTools = @('Test-PrivilegedProcess') + $aclPlan
 $repair = $directories + $aclTools + 'Repair-GchITDirectory'
 $targets[$authoritative] = $scheduledTasks + $aclTools + 'Assert-HealthScriptPath' + 'Repair-GchITDirectory'
-$targets[(Join-Path $GetComputerHealthRoot 'Test-GchPath.ps1')] = $directories + $aclTools
+$targets[(Join-Path $GetComputerHealthRoot 'TestAndFix-PathSecurity.ps1')] = $directories + $aclTools
 $targets[(Join-Path $GetComputerHealthRoot 'disk-format-migrations\migrate-to-version-9.ps1')] = $repair
 $targets[(Join-Path $GetComputerHealthRoot 'install.ps1')] = $repair
 $targets[(Join-Path $GetComputerHealthRoot 'Get-ComputerHealth.ps1')] = $health
-$targets[(Join-Path $GetComputerHealthRoot 'Invoke-GetComputerHealth.ps1')] = $health + 'New-ProtectedDirectory' + 'Initialize-GchAclNative' + 'Repair-GchITDirectory' + 'Get-PathProtectionSource'
+$targets[(Join-Path $GetComputerHealthRoot 'Invoke-GetComputerHealth.ps1')] = $health + 'New-ProtectedDirectory' + $aclPlan + 'Repair-GchITDirectory' + 'Get-PathProtectionSource'
 if (-not $UpdaterOnly) {
   $targets[(Join-Path $root 'helpers-processes.ps1')] = $scheduledTasks + 'Get-PathProtectionSource'
   $targets[(Join-Path $root 'helpers-files.ps1')] = $downloads

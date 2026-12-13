@@ -34,7 +34,7 @@ downloads in `scripts` and the authoritative updater in GetComputerHealth.
 The sync tool reads top-level function definitions with the PowerShell parser.
 It never invokes the scripts. It prepares the generated regions in the
 standalone scripts and the GetComputerHealth launcher, checker, updater,
-installer, `Test-GchPath.ps1` and version 9 migration. It then mirrors the updater and validates all
+installer, `TestAndFix-PathSecurity.ps1` and version 9 migration. It then mirrors the updater and validates all
 targets before writing. A missing or duplicate region stops the update.
 
 `Test-ProtectedFilePath` accepts the specific conditional Interactive read

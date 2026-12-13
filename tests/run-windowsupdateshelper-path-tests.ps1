@@ -22,6 +22,12 @@ function Assert-True([bool]$Condition, [string]$Message) {
 $expected = @{}
 foreach ($file in 'helpers-files.ps1', 'helpers-processes.ps1', 'Update-GetHealthCode.ps1', 'WindowsUpdatesHelper.ps1') {
     $tree = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "..\$file"), [ref]$null, [ref]$null)
+    if ($file -eq 'Update-GetHealthCode.ps1') {
+        foreach ($name in 'Assert-ProtectedFilePath', 'Save-GchAclBackup') {
+            $definition = $tree.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
+            . ([scriptblock]::Create($definition.Extent.Text))
+        }
+    }
     foreach ($name in 'Test-ProtectedFilePath', 'New-ProtectedDirectory') {
         if ($file -eq 'WindowsUpdatesHelper.ps1' -and $name -eq 'New-ProtectedDirectory') { continue }
         $definition = $tree.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
@@ -40,9 +46,13 @@ try {
     function Get-CimInstance { param($ClassName, $Filter) $script:volumeReads++; [pscustomobject]@{ DriveType = 3; FileSystem = 'NTFS'; DeviceID = '\\?\Volume{00000000-0000-0000-0000-000000000001}\' } }
     $unsafePath = ''
     $policies = @{}
+    $competingPath = $null
     function Get-Acl {
         param($LiteralPath)
         $script:aclReads++
+        if ($competingPath -and $LiteralPath -eq $fixture.FullName) {
+            [void][IO.Directory]::CreateDirectory($competingPath)
+        }
         $acl = [Security.AccessControl.DirectorySecurity]::new()
         $sddl = if ($unsafePath -and $LiteralPath.EndsWith("::$unsafePath")) { 'O:BAD:P(A;;FW;;;BU)' } else { 'O:BAD:P(A;;FA;;;BA)(A;;FRFX;;;BU)' }
         $key = $LiteralPath.Substring($LiteralPath.IndexOf('::') + 2)
@@ -82,6 +92,40 @@ try {
     $policies[$path] = 'O:BAD:P(A;;GA;;;BU)'
     Assert-True (-not (Test-ProtectedFilePath $path -FailureReason ([ref]$reason))) 'Accepted GENERIC_ALL for Users.'
     Assert-True ($reason -like '*Unsafe permissions*GENERIC_ALL*') "Lost the reason for the unsafe grant. $reason"
+    $policies.Clear()
+
+    # Reproduce the MHOST3 volume root, including its inherit-only grants.
+    $vm = 'S-1-5-83-0'
+    $cap = 'S-1-15-3-1024-2268835264-3721307629-241982045-173645152-1490879176-104643441-2915960892-1612460704'
+    $root = $fixture.Root.FullName
+    $owner = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $policies[$root] = "O:$($owner)G:$($owner)D:PAI(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;CIIO;DC;;;BU)(A;CI;LC;;;BU)(A;OICI;0x1200a9;;;BU)(A;;0x12008f;;;$vm)(A;CIIO;DCLCGR;;;$vm)(A;CIIO;DCLCGR;;;$cap)(A;;0x12008f;;;$cap)"
+    $firstChild = Join-Path $root $fixture.FullName.Split('\')[1]
+    $verified = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    Assert-True (Test-ProtectedFilePath $root -Directory -ForChildDirectory) 'Rejected the external root during repair.'
+    Assert-True (Test-ProtectedFilePath $firstChild -Directory -VerifiedPaths $verified -FailureReason ([ref]$reason)) "Rejected MHOST3 root. $reason"
+    Assert-True (Test-ProtectedFilePath $path -VerifiedPaths $verified) 'Rejected a nested protected file.'
+    Assert-True (-not (Test-ProtectedFilePath $root -Directory -VerifiedPaths $verified)) 'Ancestor cache authorized the root itself.'
+    $blocked = $null
+    $directFile = Join-Path $root 'direct.ps1'
+    Assert-True (-not (Test-ProtectedFilePath $directFile -VerifiedPaths $verified -AclFailurePath ([ref]$blocked))) 'Accepted a direct file.'
+    Assert-True ($blocked -eq $root) 'A root file must fail at the root before opening the file.'
+
+    $base = 'O:BAD:P(A;;FA;;;BA)(A;;0x1200af;;;AU)'
+    $policies[$root] = $base
+    Assert-True (Test-ProtectedFilePath $path) 'Creation of siblings must not depend on specific SIDs.'
+    foreach ($bits in '0x2','0x4') {
+        $policies[$firstChild] = "O:BAD:P(A;;$bits;;;BU)"
+        Assert-True (-not (Test-ProtectedFilePath $path)) "Accepted write access $bits in the protected directory."
+    }
+    $policies.Clear()
+    foreach ($mask in '0x40','0x10000','0x40000','0x80000','0x100','0x10','GW','GA','0x1301bf','FA') {
+        $policies[$root] = $base + "(A;;$mask;;;BU)"
+        Assert-True (-not (Test-ProtectedFilePath $path -FailureReason ([ref]$reason))) "Accepted unsafe additional grant $mask."
+        Assert-True ($reason -like '*Unsafe permissions*') "Unexpected failure for $mask. $reason"
+    }
+    $policies[$root] = $base.Replace('O:BA','O:BU')
+    Assert-True (-not (Test-ProtectedFilePath $path -FailureReason ([ref]$reason)) -and $reason -like '*Untrusted owner*') 'Trusted a user-owned root.'
     $policies.Clear()
 
     # One volume lookup and one ACL read per distinct component in a batch.
@@ -130,7 +174,29 @@ try {
     $testCreator = $expected['New-ProtectedDirectory'].Replace('O:BA', "O:$sid").Replace(';;;BA)', ";;;$sid)")
     . ([scriptblock]::Create($testCreator))
     try {
-        New-ProtectedDirectory -Path $child
+        $competingPath = Join-Path $fixture.FullName 'competing'
+        try {
+            New-ProtectedDirectory -Path $competingPath
+            throw 'Accepted a competing creator.'
+        } catch {
+            if ($_.Exception.Message -notmatch 'Win32 183') { throw }
+        } finally {
+            if ([IO.Directory]::Exists($competingPath)) { [IO.Directory]::Delete($competingPath) }
+            $competingPath = $null
+        }
+
+        $child = Join-Path $fixture.FullName 'Program Files\GetComputerHealth-AclBackups'
+        $change = [pscustomobject]@{ Path = $path; Before = $fileAcl }
+        $backup = Save-GchAclBackup -Changes @($change) -Store $child
+        try {
+            Assert-True ([IO.Path]::GetDirectoryName($backup) -eq $child) 'The backup escaped its directory.'
+            $line = [IO.File]::ReadAllLines($backup)
+            Assert-True ($line.Count -eq 1 -and $line[0] -ceq ($path + [char]9 + $fileAcl)) 'Lost the original owner or DACL.'
+            $saved = Microsoft.PowerShell.Security\Get-Acl -LiteralPath $backup
+            Assert-True ($saved.Access.Count -eq 2) 'The backup did not inherit the protected directory ACL.'
+        } finally {
+            if ([IO.Path]::GetDirectoryName($backup) -eq $child) { [IO.File]::Delete($backup) }
+        }
         foreach ($dir in (Split-Path $child), $child) {
             $acl = Microsoft.PowerShell.Security\Get-Acl -LiteralPath $dir
             Assert-True $acl.AreAccessRulesProtected "Inherited permissions on $dir."
