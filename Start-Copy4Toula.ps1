@@ -39,6 +39,59 @@ q
 #>
 
 #region Generated from scripts/release/common-functions.ps1 - do not edit
+function Get-AdminReadDescriptor {
+    # IU gets read access only behind the matching conditional Deny. Windows
+    # includes deny-only group SIDs in Member_of for a Deny ACE.
+    param([switch]$Directory)
+    if ($Directory) {
+        return [Security.AccessControl.RawSecurityDescriptor]::new(
+            'O:BAD:P(XD;OICI;FRFX;;;IU;(!(Member_of {SID(BA)})))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;CI;FRFX;;;IU)(A;OIIO;FR;;;IU)')
+    }
+    return [Security.AccessControl.RawSecurityDescriptor]::new(
+        'O:BAD:P(XD;;FRFX;;;IU;(!(Member_of {SID(BA)})))(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;IU)')
+}
+
+function Test-AdminReadAcl {
+    param([Security.AccessControl.RawSecurityDescriptor]$Descriptor, [switch]$Directory)
+    $rules = $Descriptor.DiscretionaryAcl
+    $expected = (Get-AdminReadDescriptor -Directory:$Directory).DiscretionaryAcl
+    if ($null -eq $rules -or $rules.Count -ne $expected.Count) { return $false }
+
+    # Compare binary ACEs including the condition, trustee, mask and propagation
+    # flags. Allow order can vary. Only the inherited marker may differ.
+    $remaining = [Collections.Generic.HashSet[Security.AccessControl.GenericAce]]::new()
+    foreach ($rule in $expected) { [void]$remaining.Add($rule) }
+    for ($i = 0; $i -lt $rules.Count; $i++) {
+        $ace = $rules[$i].Copy()
+        $ace.AceFlags = [int]$ace.AceFlags -band (-bnot [int][Security.AccessControl.AceFlags]::Inherited)
+        if ($i -eq 0 -and -not $ace.Equals($expected[0])) { return $false }
+        if (-not $remaining.Remove($ace)) { return $false }
+    }
+    return $true
+}
+
+function Format-FileAccessMask {
+    param([int]$Mask, [switch]$Directory)
+    # Generic access bits can survive on inherit-only ACEs such as CREATOR OWNER.
+    # Only the file-specific and standard rights belong to FileSystemRights.
+    $parts = @()
+    if ($Mask -band [int]::MinValue) { $parts += 'GENERIC_READ' }
+    if ($Mask -band 0x40000000) { $parts += 'GENERIC_WRITE' }
+    if ($Mask -band 0x20000000) { $parts += 'GENERIC_EXECUTE' }
+    if ($Mask -band 0x10000000) { $parts += 'GENERIC_ALL' }
+    $fileBits = $Mask -band [int][Security.AccessControl.FileSystemRights]::FullControl
+    if ($fileBits) {
+        $rights = ([Security.AccessControl.FileSystemRights]$fileBits).ToString()
+        if ($Directory) {
+            $rights = $rights.Replace('AppendData','CreateDirectories').Replace('WriteData','CreateFiles').Replace('ReadData','ListDirectory')
+        }
+        $parts += $rights
+    }
+    $other = $Mask -band 0x0FFFFFFF -band (-bnot $fileBits)
+    if ($other -or -not $parts.Count) { $parts += '0x{0:X8}' -f $other }
+    return $parts -join ', '
+}
+
 function Test-ProtectedFilePath {
     <#
     .SYNOPSIS
@@ -179,8 +232,18 @@ public static class ProtectedFilePathNative {
             if ($current -eq $root) { $allowedMask = $allowedMask -bor 0x4 }
 
             foreach ($ace in $sd.DiscretionaryAcl) {
+                # Check the whole policy even if only an Interactive allow
+                # survived, or a callback is marked inherit-only.
+                if ($ace -is [Security.AccessControl.QualifiedAce] -and
+                    ($ace.IsCallback -or ($ace.AceQualifier -eq 'AccessAllowed' -and
+                     $ace.SecurityIdentifier.Value -eq 'S-1-5-4'))) {
+                    if (-not (Test-AdminReadAcl -Descriptor $sd -Directory:(-not $isFile))) {
+                        throw "Unrecognized conditional or Interactive permissions on '$current'."
+                    }
+                    break
+                }
                 if ($ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly)) { continue }
-                if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback) {
+                if ($ace -isnot [Security.AccessControl.CommonAce]) {
                     throw "Unsupported ACL entry in '$current': $($ace.AceType)"
                 }
                 if ($ace.AceQualifier -eq 'AccessDenied') { continue }
@@ -194,7 +257,7 @@ public static class ProtectedFilePathNative {
                 $unsafeRights = $ace.AccessMask -band (-bnot $allowedMask)
                 if ($unsafeRights) {
                     if ($AclFailurePath) { $AclFailurePath.Value = $current }
-                    $rights = [Security.AccessControl.FileSystemRights]$unsafeRights
+                    $rights = Format-FileAccessMask $unsafeRights -Directory:(-not $isFile)
                     throw "Unsafe permissions on '$current': SID=$sid, Rights=$rights"
                 }
             }

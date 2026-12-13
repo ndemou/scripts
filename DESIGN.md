@@ -34,8 +34,15 @@ downloads in `scripts` and the authoritative updater in GetComputerHealth.
 The sync tool reads top-level function definitions with the PowerShell parser.
 It never invokes the scripts. It prepares the generated regions in the
 standalone scripts and the GetComputerHealth launcher, checker, updater,
-installer and version 9 migration. It then mirrors the updater and validates all
+installer, `Test-GchPath.ps1` and version 9 migration. It then mirrors the updater and validates all
 targets before writing. A missing or duplicate region stops the update.
+
+`Test-ProtectedFilePath` accepts the specific conditional Interactive read
+policy defined by `Get-AdminReadDescriptor`. Keep the callback Deny first.
+An Interactive allow without the complete policy must fail verification.
+Keep the worker definitions in `Get-PathProtectionSource` in sync with
+the embedded dependencies. Upgrade the validators before using the
+maintenance tool on paths shared with older downloads.
 
 To add a consumer, register its required functions and dependencies in the
 sync tool and put these markers at the top level, before the first call.

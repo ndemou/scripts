@@ -10,7 +10,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($helper, [ref]$null, [
 class WuPathTestDevice {
     static [string] GetTarget([string]$Name) { return '\Device\HarddiskVolume1' }
 }
-foreach ($name in 'Test-ProtectedFilePath', 'Show-UnprotectedPathHelp', 'Show-UnprotectedParentHelp') {
+foreach ($name in 'Get-AdminReadDescriptor', 'Test-AdminReadAcl', 'Format-FileAccessMask', 'Test-ProtectedFilePath', 'Show-UnprotectedPathHelp', 'Show-UnprotectedParentHelp') {
     $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
     . ([scriptblock]::Create($definition.Extent.Text.Replace('ProtectedFilePathNative', 'WuPathTestDevice')))
 }
@@ -39,11 +39,14 @@ try {
     $script:volumeReads = $script:aclReads = 0
     function Get-CimInstance { param($ClassName, $Filter) $script:volumeReads++; [pscustomobject]@{ DriveType = 3; FileSystem = 'NTFS'; DeviceID = '\\?\Volume{00000000-0000-0000-0000-000000000001}\' } }
     $unsafePath = ''
+    $policies = @{}
     function Get-Acl {
         param($LiteralPath)
         $script:aclReads++
-        $acl = [Security.AccessControl.FileSecurity]::new()
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
         $sddl = if ($unsafePath -and $LiteralPath.EndsWith("::$unsafePath")) { 'O:BAD:P(A;;FW;;;BU)' } else { 'O:BAD:P(A;;FA;;;BA)(A;;FRFX;;;BU)' }
+        $key = $LiteralPath.Substring($LiteralPath.IndexOf('::') + 2)
+        if ($policies.ContainsKey($key)) { $sddl = $policies[$key] }
         $acl.SetSecurityDescriptorSddlForm($sddl)
         $acl
     }
@@ -55,6 +58,32 @@ try {
         $protected = Test-ProtectedFilePath $path -FailureReason ([ref]$reason)
         Assert-True $protected "Expected to accept $name with protected ACLs. $reason"
     }
+    # Windows may reorder allows or mark inherited rules. The first ACE
+    # must still deny non-admin Interactive users before granting Read.
+    $folder = 'O:BAD:P(XD;OICI;FRFX;;;IU;(!(Member_of {SID(BA)})))(A;OIIO;FR;;;IU)(A;CI;FRFX;;;IU)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'
+    $fileAcl = 'O:BAD:AI(XD;ID;FRFX;;;IU;(!(Member_of {SID(BA)})))(A;ID;FR;;;IU)(A;ID;FA;;;BA)(A;ID;FA;;;SY)'
+    $policies[$fixture.FullName] = $folder
+    $policies[$path] = $fileAcl
+    Assert-True (Test-ProtectedFilePath $path -FailureReason ([ref]$reason)) "Rejected conditional permissions. $reason"
+    foreach ($bad in @(
+        $fileAcl.Substring(0,8) + $fileAcl.Substring($fileAcl.IndexOf('(A;'))
+        $fileAcl.Replace('SID(BA)', 'SID(BU)')
+        $fileAcl.Replace('FR;;;IU','FW;;;IU')
+        $fileAcl.Replace('O:BA','O:BU')
+        $fileAcl + '(A;;FR;;;BU)'
+    )) {
+        $policies[$path] = $bad
+        Assert-True (-not (Test-ProtectedFilePath $path)) "Accepted corrupt file ACL $bad"
+    }
+    $policies[$path] = $fileAcl
+    $policies[$fixture.FullName] = $folder.Replace('XD;OICI','XD;CI')
+    Assert-True (-not (Test-ProtectedFilePath $path)) 'Accepted a parent missing file Deny inheritance.'
+    $policies.Clear()
+    $policies[$path] = 'O:BAD:P(A;;GA;;;BU)'
+    Assert-True (-not (Test-ProtectedFilePath $path -FailureReason ([ref]$reason))) 'Accepted GENERIC_ALL for Users.'
+    Assert-True ($reason -like '*Unsafe permissions*GENERIC_ALL*') "Lost the reason for the unsafe grant. $reason"
+    $policies.Clear()
+
     # One volume lookup and one ACL read per distinct component in a batch.
     $verified = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $script:volumeReads = $script:aclReads = 0

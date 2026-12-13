@@ -98,6 +98,59 @@ The collection of objects (strings) to be joined. Objects are converted to strin
   (($ArgumentList | ForEach-Object { Quote-Win32Arg ([string]$_) }) -join ' ')
 }
 
+function Get-AdminReadDescriptor {
+    # IU gets read access only behind the matching conditional Deny. Windows
+    # includes deny-only group SIDs in Member_of for a Deny ACE.
+    param([switch]$Directory)
+    if ($Directory) {
+        return [Security.AccessControl.RawSecurityDescriptor]::new(
+            'O:BAD:P(XD;OICI;FRFX;;;IU;(!(Member_of {SID(BA)})))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;CI;FRFX;;;IU)(A;OIIO;FR;;;IU)')
+    }
+    return [Security.AccessControl.RawSecurityDescriptor]::new(
+        'O:BAD:P(XD;;FRFX;;;IU;(!(Member_of {SID(BA)})))(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;IU)')
+}
+
+function Test-AdminReadAcl {
+    param([Security.AccessControl.RawSecurityDescriptor]$Descriptor, [switch]$Directory)
+    $rules = $Descriptor.DiscretionaryAcl
+    $expected = (Get-AdminReadDescriptor -Directory:$Directory).DiscretionaryAcl
+    if ($null -eq $rules -or $rules.Count -ne $expected.Count) { return $false }
+
+    # Compare binary ACEs including the condition, trustee, mask and propagation
+    # flags. Allow order can vary. Only the inherited marker may differ.
+    $remaining = [Collections.Generic.HashSet[Security.AccessControl.GenericAce]]::new()
+    foreach ($rule in $expected) { [void]$remaining.Add($rule) }
+    for ($i = 0; $i -lt $rules.Count; $i++) {
+        $ace = $rules[$i].Copy()
+        $ace.AceFlags = [int]$ace.AceFlags -band (-bnot [int][Security.AccessControl.AceFlags]::Inherited)
+        if ($i -eq 0 -and -not $ace.Equals($expected[0])) { return $false }
+        if (-not $remaining.Remove($ace)) { return $false }
+    }
+    return $true
+}
+
+function Format-FileAccessMask {
+    param([int]$Mask, [switch]$Directory)
+    # Generic access bits can survive on inherit-only ACEs such as CREATOR OWNER.
+    # Only the file-specific and standard rights belong to FileSystemRights.
+    $parts = @()
+    if ($Mask -band [int]::MinValue) { $parts += 'GENERIC_READ' }
+    if ($Mask -band 0x40000000) { $parts += 'GENERIC_WRITE' }
+    if ($Mask -band 0x20000000) { $parts += 'GENERIC_EXECUTE' }
+    if ($Mask -band 0x10000000) { $parts += 'GENERIC_ALL' }
+    $fileBits = $Mask -band [int][Security.AccessControl.FileSystemRights]::FullControl
+    if ($fileBits) {
+        $rights = ([Security.AccessControl.FileSystemRights]$fileBits).ToString()
+        if ($Directory) {
+            $rights = $rights.Replace('AppendData','CreateDirectories').Replace('WriteData','CreateFiles').Replace('ReadData','ListDirectory')
+        }
+        $parts += $rights
+    }
+    $other = $Mask -band 0x0FFFFFFF -band (-bnot $fileBits)
+    if ($other -or -not $parts.Count) { $parts += '0x{0:X8}' -f $other }
+    return $parts -join ', '
+}
+
 function Test-ProtectedFilePath {
     <#
     .SYNOPSIS
@@ -238,8 +291,18 @@ public static class ProtectedFilePathNative {
             if ($current -eq $root) { $allowedMask = $allowedMask -bor 0x4 }
 
             foreach ($ace in $sd.DiscretionaryAcl) {
+                # Check the whole policy even if only an Interactive allow
+                # survived, or a callback is marked inherit-only.
+                if ($ace -is [Security.AccessControl.QualifiedAce] -and
+                    ($ace.IsCallback -or ($ace.AceQualifier -eq 'AccessAllowed' -and
+                     $ace.SecurityIdentifier.Value -eq 'S-1-5-4'))) {
+                    if (-not (Test-AdminReadAcl -Descriptor $sd -Directory:(-not $isFile))) {
+                        throw "Unrecognized conditional or Interactive permissions on '$current'."
+                    }
+                    break
+                }
                 if ($ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly)) { continue }
-                if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback) {
+                if ($ace -isnot [Security.AccessControl.CommonAce]) {
                     throw "Unsupported ACL entry in '$current': $($ace.AceType)"
                 }
                 if ($ace.AceQualifier -eq 'AccessDenied') { continue }
@@ -253,7 +316,7 @@ public static class ProtectedFilePathNative {
                 $unsafeRights = $ace.AccessMask -band (-bnot $allowedMask)
                 if ($unsafeRights) {
                     if ($AclFailurePath) { $AclFailurePath.Value = $current }
-                    $rights = [Security.AccessControl.FileSystemRights]$unsafeRights
+                    $rights = Format-FileAccessMask $unsafeRights -Directory:(-not $isFile)
                     throw "Unsafe permissions on '$current': SID=$sid, Rights=$rights"
                 }
             }
@@ -517,6 +580,141 @@ function Assert-HealthScriptPath {
     }
 }
 
+function Initialize-GchAclNative {
+    # Set permissions on the same handle that was checked for links. Do not
+    # recursively follow paths on the strength of an earlier directory listing.
+    if (-not ('GchAclSecurity' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using Microsoft.Win32.SafeHandles;
+
+public static class GchAclSecurity {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Info {
+        public FileAttributes Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Modified;
+        public uint Volume, High, Low, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
+        uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle file, out Info info);
+    [DllImport("ntdll.dll")]
+    static extern int NtSetSecurityObject(SafeFileHandle file, uint parts, byte[] descriptor);
+    [DllImport("ntdll.dll")]
+    static extern int RtlNtStatusToDosError(int status);
+
+    static readonly RawSecurityDescriptor Folder =
+        new RawSecurityDescriptor("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)");
+    static readonly RawSecurityDescriptor FileAcl =
+        new RawSecurityDescriptor("O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)");
+    const AccessControlSections Sections = AccessControlSections.Owner | AccessControlSections.Access;
+
+    [DllImport("ntdll.dll")]
+    static extern int NtQuerySecurityObject(SafeFileHandle file, uint parts,
+        [Out] byte[] descriptor, int length, out int needed);
+
+    public static RawSecurityDescriptor ReadAcl(SafeFileHandle h) {
+        // GetSecurityInfo can infer inheritance or protection by comparing
+        // legacy ACLs to their parent. Back up the stored owner and DACL.
+        int needed;
+        var bytes = new byte[1024];
+        int status = NtQuerySecurityObject(h, 5, bytes, bytes.Length, out needed);
+        if (status == unchecked((int)0xc0000023)) { // STATUS_BUFFER_TOO_SMALL
+            bytes = new byte[needed];
+            status = NtQuerySecurityObject(h, 5, bytes, bytes.Length, out needed);
+        }
+        if (status < 0) throw new Win32Exception(RtlNtStatusToDosError(status));
+        return new RawSecurityDescriptor(bytes, 0);
+    }
+
+    public static bool IsStrict(RawSecurityDescriptor sd, bool dir) {
+        var target = dir ? Folder : FileAcl;
+        var rules = sd.DiscretionaryAcl;
+        var expected = target.DiscretionaryAcl;
+        return sd.Owner == target.Owner && (sd.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0 &&
+            rules != null && rules.Count == 2 &&
+            ((rules[0] == expected[0] && rules[1] == expected[1]) ||
+             (rules[0] == expected[1] && rules[1] == expected[0]));
+    }
+
+    public static SafeFileHandle Open(string path, bool dir, bool writable, out ulong id) {
+        if (path.EndsWith(".") || path.EndsWith(" ") || Path.GetFullPath(path) != path)
+            throw new IOException("Ambiguous name: " + path);
+        // OPEN_REPARSE_POINT | BACKUP_SEMANTICS. Do not share delete access.
+        uint access = writable ? 0x000e0080u : 0x00020080u;
+        var h = CreateFile(path, access, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        try {
+            Info i;
+            if (h.IsInvalid || !GetFileInformationByHandle(h, out i))
+                throw Failure(path, Marshal.GetLastWin32Error());
+            if ((i.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                dir != ((i.Attributes & FileAttributes.Directory) != 0) || (!dir && i.Links != 1))
+                throw new IOException("Link or changed object: " + path);
+
+            id = ((ulong)i.IndexHigh << 32) | i.IndexLow;
+            return h;
+        } catch { h.Dispose(); throw; }
+    }
+
+    public static void SetAcl(SafeFileHandle h, RawSecurityDescriptor target) {
+        // Write the owner and protected DACL only on h. Do not trigger
+        // Win32 propagation of inheritable rules to existing children.
+        var bytes = new byte[target.BinaryLength];
+        target.GetBinaryForm(bytes, 0);
+        int status = NtSetSecurityObject(h, 0x80000005, bytes);
+        if (status < 0) throw new Win32Exception(RtlNtStatusToDosError(status));
+    }
+
+    static void Visit(string path, Dictionary<string,ulong> inventory, StreamWriter backup) {
+        bool dir = (File.GetAttributes(path) & FileAttributes.Directory) != 0;
+        ulong id;
+        using (var h = Open(path, dir, true, out id)) {
+            try {
+                if (backup != null) {
+                    inventory.Add(path, id);
+                    backup.WriteLine(path + "\t" + ReadAcl(h).GetSddlForm(Sections));
+                } else {
+                    ulong expected;
+                    if (!inventory.TryGetValue(path, out expected) || expected != id)
+                        throw new IOException("Tree changed during repair: " + path);
+                    SetAcl(h, dir ? Folder : FileAcl);
+                    var after = ReadAcl(h);
+                    if (!IsStrict(after, dir))
+                        throw new IOException("ACL verification failed: " + path + " " + after.GetSddlForm(Sections));
+                    inventory.Remove(path);
+                }
+            } catch (Win32Exception error) { throw Failure(path, error.NativeErrorCode); }
+            if (dir)
+                foreach (string child in Directory.GetFileSystemEntries(path)) Visit(child, inventory, backup);
+        }
+    }
+
+    static IOException Failure(string path, int code) {
+        return new IOException(path + " (Win32 " + code + "): " + new Win32Exception(code).Message);
+    }
+
+    public static int Apply(string path, string file) {
+        var entries = new Dictionary<string,ulong>(StringComparer.Ordinal);
+        using (var output = new StreamWriter(new FileStream(file, FileMode.CreateNew, FileAccess.Write)))
+            Visit(path, entries, output);
+        int count = entries.Count;
+        Visit(path, entries, null);
+        if (entries.Count != 0) throw new IOException("Tree changed during repair.");
+        return count;
+    }
+}
+'@
+    }
+}
+
 function Repair-GchITDirectory {
     <#
     .SYNOPSIS
@@ -552,114 +750,10 @@ function Repair-GchITDirectory {
         [IO.File]::Delete($done)
     }
 
-    # Set permissions on the same handle that was checked for links. Do not
-    # recursively follow paths on the strength of an earlier directory listing.
-    if (-not ('GchAclMigration9' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.IO;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Security.AccessControl;
-using Microsoft.Win32.SafeHandles;
-
-public static class GchAclMigration9 {
-    [StructLayout(LayoutKind.Sequential)]
-    struct Info {
-        public FileAttributes Attributes;
-        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Modified;
-        public uint Volume, High, Low, Links, IndexHigh, IndexLow;
-    }
-
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-    static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
-        uint disposition, uint flags, IntPtr template);
-    [DllImport("kernel32.dll", SetLastError=true)]
-    static extern bool GetFileInformationByHandle(SafeFileHandle file, out Info info);
-    [DllImport("advapi32.dll")]
-    static extern int SetSecurityInfo(SafeFileHandle file, int type, uint parts,
-        byte[] owner, IntPtr group, byte[] dacl, IntPtr sacl);
-
-    static readonly RawSecurityDescriptor Folder =
-        new RawSecurityDescriptor("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)");
-    static readonly RawSecurityDescriptor FileAcl =
-        new RawSecurityDescriptor("O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)");
-    const AccessControlSections Sections = AccessControlSections.Owner | AccessControlSections.Access;
-
-    static RawSecurityDescriptor ReadAcl(FileSystemInfo item) {
-        FileSystemSecurity acl = item is DirectoryInfo
-            ? (FileSystemSecurity)((DirectoryInfo)item).GetAccessControl(Sections)
-            : ((FileInfo)item).GetAccessControl(Sections);
-        return new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0);
-    }
-
-    static void Visit(string path, Dictionary<string,ulong> inventory, StreamWriter backup) {
-        if (path.EndsWith(".") || path.EndsWith(" ") || Path.GetFullPath(path) != path)
-            throw new IOException("Ambiguous name: " + path);
-        bool dir = (File.GetAttributes(path) & FileAttributes.Directory) != 0;
-        // OPEN_REPARSE_POINT | BACKUP_SEMANTICS. Do not share delete access.
-        // MAXIMUM_ALLOWED on directories avoids implicit ACL propagation to children.
-        using (var h = CreateFile(path, dir ? 0x02000000u : 0x000e0080u, 3,
-                                  IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
-            Info i;
-            if (h.IsInvalid || !GetFileInformationByHandle(h, out i))
-                throw Failure(path, Marshal.GetLastWin32Error());
-            if ((i.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                dir != ((i.Attributes & FileAttributes.Directory) != 0) || (!dir && i.Links != 1))
-                throw new IOException("Link or changed object: " + path);
-
-            var item = dir ? (FileSystemInfo)new DirectoryInfo(path) : new FileInfo(path);
-            ulong id = ((ulong)i.IndexHigh << 32) | i.IndexLow;
-            if (backup != null) {
-                inventory.Add(path, id);
-                backup.WriteLine(path + "\t" + ReadAcl(item).GetSddlForm(Sections));
-            } else {
-                ulong expected;
-                if (!inventory.TryGetValue(path, out expected) || expected != id)
-                    throw new IOException("Tree changed during repair: " + path);
-                var target = dir ? Folder : FileAcl;
-                var owner = new byte[target.Owner.BinaryLength];
-                var dacl = new byte[target.DiscretionaryAcl.BinaryLength];
-                target.Owner.GetBinaryForm(owner, 0);
-                target.DiscretionaryAcl.GetBinaryForm(dacl, 0);
-                // SE_FILE_OBJECT, protected DACL and owner.
-                int error = SetSecurityInfo(h, 1, 0x80000005, owner, IntPtr.Zero, dacl, IntPtr.Zero);
-                if (error != 0) throw Failure(path, error);
-                var after = ReadAcl(item);
-                var rules = after.DiscretionaryAcl;
-                var expectedRules = target.DiscretionaryAcl;
-                if (after.Owner != target.Owner || (after.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 ||
-                    rules == null || rules.Count != 2 ||
-                    !((rules[0] == expectedRules[0] && rules[1] == expectedRules[1]) ||
-                      (rules[0] == expectedRules[1] && rules[1] == expectedRules[0])))
-                    throw new IOException("ACL verification failed: " + path + " " + after.GetSddlForm(Sections));
-                inventory.Remove(path);
-            }
-            if (dir)
-                foreach (string child in Directory.GetFileSystemEntries(path)) Visit(child, inventory, backup);
-        }
-    }
-
-    static IOException Failure(string path, int code) {
-        return new IOException(path + " (Win32 " + code + "): " + new Win32Exception(code).Message);
-    }
-
-    public static int Apply(string path, string file) {
-        var entries = new Dictionary<string,ulong>(StringComparer.Ordinal);
-        using (var output = new StreamWriter(new FileStream(file, FileMode.CreateNew, FileAccess.Write)))
-            Visit(path, entries, output);
-        int count = entries.Count;
-        Visit(path, entries, null);
-        if (entries.Count != 0) throw new IOException("Tree changed during repair.");
-        return count;
-    }
-}
-'@
-    }
+    Initialize-GchAclNative
     $backup = Join-Path $store ("IT-{0}.tsv" -f [guid]::NewGuid())
     Write-Host "Securing $tree for Administrators and SYSTEM. Owner and DACL backup: $backup"
-    $count = [GchAclMigration9]::Apply($tree, $backup)
+    $count = [GchAclSecurity]::Apply($tree, $backup)
     Assert-ProtectedFilePath $tree -Directory
     $record = [IO.File]::Open($done, 'CreateNew', 'Write', 'None')
     $record.Dispose()
@@ -669,8 +763,8 @@ public static class GchAclMigration9 {
 function Get-PathProtectionSource {
     param([switch]$Health)
     # Transfer the already loaded checks to a worker or remote runspace.
-    $names = 'Test-ProtectedFilePath','Assert-ProtectedFilePath','New-ProtectedDirectory'
-    if ($Health) { $names += 'Test-PrivilegedProcess','Assert-HealthScriptPath','Repair-GchITDirectory' }
+    $names = 'Get-AdminReadDescriptor','Test-AdminReadAcl','Format-FileAccessMask','Test-ProtectedFilePath','Assert-ProtectedFilePath','New-ProtectedDirectory'
+    if ($Health) { $names += 'Test-PrivilegedProcess','Assert-HealthScriptPath','Initialize-GchAclNative','Repair-GchITDirectory' }
     $definitions = foreach ($name in $names) {
         (Get-Command -CommandType Function -Name $name -ErrorAction Stop).ScriptBlock.Ast.Extent.Text
     }

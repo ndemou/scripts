@@ -44,7 +44,7 @@ function Get-TopLevelFunctions([string]$Text, [string]$Path) {
 }
 
 $common = Get-TopLevelFunctions ([IO.File]::ReadAllText($source)) $source
-$pathCheck = @('Test-ProtectedFilePath')
+$pathCheck = @('Get-AdminReadDescriptor', 'Test-AdminReadAcl', 'Format-FileAccessMask', 'Test-ProtectedFilePath')
 $assertions = $pathCheck + 'Assert-ProtectedFilePath'
 $directories = $assertions + 'New-ProtectedDirectory'
 $health = $assertions + 'Test-PrivilegedProcess' + 'Assert-HealthScriptPath'
@@ -59,12 +59,14 @@ if (-not (Test-Path -LiteralPath $upstreamPath -PathType Leaf)) {
 $authoritative = (Resolve-Path -LiteralPath $upstreamPath).ProviderPath
 $mirror = Join-Path $root $updater
 if ($authoritative -eq $mirror) { throw 'GetComputerHealthRoot must point to a separate checkout.' }
-$repair = $directories + 'Test-PrivilegedProcess' + 'Repair-GchITDirectory'
-$targets[$authoritative] = $scheduledTasks + 'Test-PrivilegedProcess' + 'Assert-HealthScriptPath' + 'Repair-GchITDirectory'
+$aclTools = @('Test-PrivilegedProcess', 'Initialize-GchAclNative')
+$repair = $directories + $aclTools + 'Repair-GchITDirectory'
+$targets[$authoritative] = $scheduledTasks + $aclTools + 'Assert-HealthScriptPath' + 'Repair-GchITDirectory'
+$targets[(Join-Path $GetComputerHealthRoot 'Test-GchPath.ps1')] = $directories + $aclTools
 $targets[(Join-Path $GetComputerHealthRoot 'disk-format-migrations\migrate-to-version-9.ps1')] = $repair
 $targets[(Join-Path $GetComputerHealthRoot 'install.ps1')] = $repair
 $targets[(Join-Path $GetComputerHealthRoot 'Get-ComputerHealth.ps1')] = $health
-$targets[(Join-Path $GetComputerHealthRoot 'Invoke-GetComputerHealth.ps1')] = $health + 'New-ProtectedDirectory' + 'Repair-GchITDirectory' + 'Get-PathProtectionSource'
+$targets[(Join-Path $GetComputerHealthRoot 'Invoke-GetComputerHealth.ps1')] = $health + 'New-ProtectedDirectory' + 'Initialize-GchAclNative' + 'Repair-GchITDirectory' + 'Get-PathProtectionSource'
 if (-not $UpdaterOnly) {
   $targets[(Join-Path $root 'helpers-processes.ps1')] = $scheduledTasks + 'Get-PathProtectionSource'
   $targets[(Join-Path $root 'helpers-files.ps1')] = $downloads
