@@ -1137,9 +1137,10 @@ function Invoke-PathSecurityPlan {
 
     Write-Host "Checked $($plan.Count) objects for '$target'. Changes needed on $($changes.Count)."
     $confirmPlan = -not $AutoFix -and ($repairs -or $Recurse)
-    if ($WhatIfOnly -or $confirmPlan) { Show-GchAclPlan $changes }
+    $canApply = -not $WhatIfOnly -and (Test-PrivilegedProcess)
+    if ($WhatIfOnly -or $confirmPlan) { Show-GchAclPlan $changes -ForApproval:$canApply }
     if ($WhatIfOnly) { Write-Host 'Preview only. No changes made.'; return }
-    if (-not (Test-PrivilegedProcess)) { throw 'Changes require an elevated session. No changes made.' }
+    if (-not $canApply) { throw 'Changes require an elevated session. No changes made.' }
     if ($confirmPlan) {
         try { $answer = Read-Host 'Apply all changes shown above? [y/N]' }
         catch { $answer = '' }

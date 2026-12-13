@@ -820,10 +820,27 @@
           <a class="script-link" href="TestAndFix-PathSecurity.ps1">TestAndFix-PathSecurity.ps1</a>
           <button class="copy-button" data-copy="$dir=&quot;C:\IT\bin&quot;;$f=&quot;TestAndFix-PathSecurity.ps1&quot;;mkdir $dir -force &gt;$null;iwr -useb https://ndemou.github.io/scripts/$f -out $dir\$f" title="Copy download command for TestAndFix-PathSecurity.ps1" aria-label="Copy download command for TestAndFix-PathSecurity.ps1"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 2.75A1.75 1.75 0 0 1 6.75 1h5.5A1.75 1.75 0 0 1 14 2.75v6.5A1.75 1.75 0 0 1 12.25 11h-5.5A1.75 1.75 0 0 1 5 9.25zm1.75-.25a.25.25 0 0 0-.25.25v6.5c0 .138.112.25.25.25h5.5a.25.25 0 0 0 .25-.25v-6.5a.25.25 0 0 0-.25-.25z"></path><path d="M2 5.75C2 4.784 2.784 4 3.75 4h.5a.75.75 0 0 1 0 1.5h-.5a.25.25 0 0 0-.25.25v6.5c0 .138.112.25.25.25h5.5a.25.25 0 0 0 .25-.25v-.5a.75.75 0 0 1 1.5 0v.5A1.75 1.75 0 0 1 9.25 14h-5.5A1.75 1.75 0 0 1 2 12.25z"></path></svg>          </button>
         </div>
-          <p class="script-synopsis">Checks and secures a local path for administrators and SYSTEM.</p>
+          <p class="script-synopsis">Checks and helps secure file system paths used by code that runs with elevated privileges.</p>
         <details class="script-details">
           <summary>Read more</summary>
-          <p class="script-details-text">Without parameters, check the installed script and its ancestors. Only the<br>dedicated administration tree or installation components may be repaired.<br>Exact strict v9 permissions on this default path are upgraded automatically.<br>Other repairs show the plan and ask for approval. Use a trusted copy in an<br>elevated Windows PowerShell session to apply changes.<br>.PARAMETER Path<br>Existing absolute local path. Ancestors are verified and left untouched.<br>.PARAMETER Recurse<br>Include every existing object below the specified directory. Reject links.<br>.PARAMETER AutoFix<br>Apply the administrator policy without questions, after a complete preflight.<br>.PARAMETER WhatIf<br>Display the plan without writing a backup or changing permissions.<br><span class="detail-directive">.EXAMPLE</span><br>.\TestAndFix-PathSecurity.ps1<br><span class="detail-directive">.EXAMPLE</span><br>.\TestAndFix-PathSecurity.ps1 -Recurse -Path C:\IT -WhatIf<br><span class="detail-directive">.EXAMPLE</span><br>.\TestAndFix-PathSecurity.ps1 -AutoFix -Recurse -Path C:\IT</p>
+          <p class="script-details-text">Anyone who can modify or replace code that runs with elevated privileges<br>can run their own code with those privileges.</p>
+          <p class="script-details-text">Suppose a scheduled task runs C:\IT\bin\Backup.ps1 as SYSTEM or under a<br>Domain Admin account. Even if a user cannot edit Backup.ps1, permissions<br>on a parent directory may let them replace the file or an entire directory<br>such as C:\IT\bin. The next time the task runs, it follows the same path<br>and executes the user&#x27;s code with the task&#x27;s privileges.</p>
+          <p class="script-details-text">Protect the entire path from the drive root to each file. Include the<br>paths to any modules or libraries the code loads. The tool checks<br>ownership and NTFS permissions at every level of each path you select.</p>
+          <p class="script-details-text">Which files and directories can change?</p>
+          <p class="script-details-text">With -Path, only the specified file or directory can change. Add -Recurse<br>to include all existing files and subdirectories below it. The tool stops<br>if a parent directory fails the security check. It leaves parents untouched.</p>
+          <p class="script-details-text">Without parameters, the tool checks its own path. Run it from a directory<br>named bin. For example, in C:\IT\bin it can repair C:\IT, C:\IT\bin and<br>TestAndFix-PathSecurity.ps1 itself. It leaves C:\ and other files alone.<br>If bin is deeper under C:\IT (or another drive&#x27;s top-level IT directory),<br>the tool includes every directory from IT down to bin.</p>
+          <p class="script-details-text">Elsewhere, it can repair itself and bin. It also includes the directory<br>directly above bin if its name is GetComputerHealth or Get-ComputerHealth.</p>
+          <p class="script-details-text">What permissions does a repair set?</p>
+          <p class="script-details-text">The tool backs up the owner and discretionary access control list (DACL)<br>of each item it changes.<br>It sets the owner to BUILTIN\Administrators, disables inheritance from<br>the parent and replaces the DACL. Windows evaluates the rules in order.</p>
+          <p class="script-details-text">- Deny Read and Execute to INTERACTIVE users who are not members of<br>BUILTIN\Administrators.<br>- Allow Full Control to SYSTEM and BUILTIN\Administrators.<br>- Allow INTERACTIVE users Read and Execute on directories and Read on files.</p>
+          <p class="script-details-text">The conditional Deny limits the last rule to interactive administrators.<br>They can browse directories and read files without elevating.</p>
+          <p class="script-details-text">New files and subdirectories inherit the directory rules. A repair removes<br>all other grants on the items it changes, so service accounts may lose access.</p>
+          <p class="script-details-text">When does the tool ask for approval?</p>
+          <p class="script-details-text">Use -WhatIf to preview changes without writing anything. Use a trusted<br>copy in an elevated Windows PowerShell session to apply changes.</p>
+          <p class="script-details-text">The tool shows the plan and asks for approval unless you use -AutoFix.<br>This applies to all recursive repairs.</p>
+          <p class="script-details-text">Without -Recurse, there is one exception. The tool adds the interactive<br>access rules without prompting if every item needing a change meets both<br>conditions below. This also applies when you specify -Path.</p>
+          <p class="script-details-text">- BUILTIN\Administrators owns the item and inheritance is disabled.<br>- The only two rules give SYSTEM and BUILTIN\Administrators Full Control.<br>On directories, both rules also apply to subdirectories and files.</p>
+          <p class="script-details-text">.PARAMETER Path<br>Existing absolute local path. Ancestors are verified and left untouched.<br>.PARAMETER Recurse<br>Include every existing object below the specified directory. Reject links.<br>.PARAMETER AutoFix<br>Apply the administrator policy without questions, after a complete preflight.<br>.PARAMETER WhatIf<br>Display the plan without writing a backup or changing permissions.<br><span class="detail-directive">.EXAMPLE</span><br>.\TestAndFix-PathSecurity.ps1<br><span class="detail-directive">.EXAMPLE</span><br>.\TestAndFix-PathSecurity.ps1 -Recurse -Path C:\IT -WhatIf<br><span class="detail-directive">.EXAMPLE</span><br>.\TestAndFix-PathSecurity.ps1 -AutoFix -Recurse -Path C:\IT</p>
         </details>
       </li>
       <li class="script-item">
@@ -952,7 +969,7 @@
       Source repository:
       <a href="https://github.com/ndemou/scripts">github.com/ndemou/scripts</a>
     </p>
-    <p class="footer">Last updated at 2026-12-13 17:03 UTC</p>
+    <p class="footer">Last updated at 2026-12-13 18:36 UTC</p>
   </main>
   <script>
     document.addEventListener("click", async (event) => {

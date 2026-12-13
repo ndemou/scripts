@@ -1,12 +1,69 @@
 <#
 .SYNOPSIS
-Checks and secures a local path for administrators and SYSTEM.
+Checks and helps secure file system paths used by code that runs with elevated privileges.
 .DESCRIPTION
-Without parameters, check the installed script and its ancestors. Only the
-dedicated administration tree or installation components may be repaired.
-Exact strict v9 permissions on this default path are upgraded automatically.
-Other repairs show the plan and ask for approval. Use a trusted copy in an
-elevated Windows PowerShell session to apply changes.
+Anyone who can modify or replace code that runs with elevated privileges
+can run their own code with those privileges.
+
+Suppose a scheduled task runs C:\IT\bin\Backup.ps1 as SYSTEM or under a
+Domain Admin account. Even if a user cannot edit Backup.ps1, permissions
+on a parent directory may let them replace the file or an entire directory
+such as C:\IT\bin. The next time the task runs, it follows the same path
+and executes the user's code with the task's privileges.
+
+Protect the entire path from the drive root to each file. Include the
+paths to any modules or libraries the code loads. The tool checks
+ownership and NTFS permissions at every level of each path you select.
+
+Which files and directories can change?
+
+With -Path, only the specified file or directory can change. Add -Recurse
+to include all existing files and subdirectories below it. The tool stops
+if a parent directory fails the security check. It leaves parents untouched.
+
+Without parameters, the tool checks its own path. Run it from a directory
+named bin. For example, in C:\IT\bin it can repair C:\IT, C:\IT\bin and
+TestAndFix-PathSecurity.ps1 itself. It leaves C:\ and other files alone.
+If bin is deeper under C:\IT (or another drive's top-level IT directory),
+the tool includes every directory from IT down to bin.
+
+Elsewhere, it can repair itself and bin. It also includes the directory
+directly above bin if its name is GetComputerHealth or Get-ComputerHealth.
+
+What permissions does a repair set?
+
+The tool backs up the owner and discretionary access control list (DACL)
+of each item it changes.
+It sets the owner to BUILTIN\Administrators, disables inheritance from
+the parent and replaces the DACL. Windows evaluates the rules in order.
+
+- Deny Read and Execute to INTERACTIVE users who are not members of
+  BUILTIN\Administrators.
+- Allow Full Control to SYSTEM and BUILTIN\Administrators.
+- Allow INTERACTIVE users Read and Execute on directories and Read on files.
+
+The conditional Deny limits the last rule to interactive administrators.
+They can browse directories and read files without elevating.
+
+New files and subdirectories inherit the directory rules. A repair removes
+all other grants on the items it changes, so service accounts may lose access.
+
+When does the tool ask for approval?
+
+Use -WhatIf to preview changes without writing anything. Use a trusted
+copy in an elevated Windows PowerShell session to apply changes.
+
+The tool shows the plan and asks for approval unless you use -AutoFix.
+This applies to all recursive repairs.
+
+Without -Recurse, there is one exception. The tool adds the interactive
+access rules without prompting if every item needing a change meets both
+conditions below. This also applies when you specify -Path.
+
+- BUILTIN\Administrators owns the item and inheritance is disabled.
+- The only two rules give SYSTEM and BUILTIN\Administrators Full Control.
+  On directories, both rules also apply to subdirectories and files.
+
 .PARAMETER Path
 Existing absolute local path. Ancestors are verified and left untouched.
 .PARAMETER Recurse
@@ -629,9 +686,10 @@ function Invoke-PathSecurityPlan {
 
     Write-Host "Checked $($plan.Count) objects for '$target'. Changes needed on $($changes.Count)."
     $confirmPlan = -not $AutoFix -and ($repairs -or $Recurse)
-    if ($WhatIfOnly -or $confirmPlan) { Show-GchAclPlan $changes }
+    $canApply = -not $WhatIfOnly -and (Test-PrivilegedProcess)
+    if ($WhatIfOnly -or $confirmPlan) { Show-GchAclPlan $changes -ForApproval:$canApply }
     if ($WhatIfOnly) { Write-Host 'Preview only. No changes made.'; return }
-    if (-not (Test-PrivilegedProcess)) { throw 'Changes require an elevated session. No changes made.' }
+    if (-not $canApply) { throw 'Changes require an elevated session. No changes made.' }
     if ($confirmPlan) {
         try { $answer = Read-Host 'Apply all changes shown above? [y/N]' }
         catch { $answer = '' }
@@ -653,6 +711,13 @@ function Invoke-PathSecurityPlan {
         if ($pending.Count -gt 10) { Write-Warning 'Showing only the first 10 pending paths. Run a fresh preview for the full list.' }
         throw
     }
+}
+
+function Test-CanPromptForPath {
+    return [Environment]::UserInteractive -and
+        -not [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -and
+        $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected -and
+        -not ([Environment]::GetCommandLineArgs() -match '^-(?:noni|noninteractive)$')
 }
 #endregion Generated functions
 
@@ -687,7 +752,7 @@ function Get-GchPathScope {
 }
 
 function Show-GchAclPlan {
-    param($Changes)
+    param($Changes, [switch]$ForApproval)
     Write-Host 'The following owners and DACLs will be replaced.'
     foreach ($item in $Changes) {
         Write-Host ""
@@ -703,14 +768,41 @@ function Show-GchAclPlan {
         Write-Host "  Proposed owner and DACL $($item.Target.GetSddlForm('Owner,Access'))"
     }
     Write-Host ''
-    Write-Host 'BUILTIN\Administrators will own each listed object. Administrators and SYSTEM get Full Control.'
-    Write-Host 'A conditional Deny blocks ordinary interactive users before Interactive receives Read.'
-    Write-Host 'Administrators using a filtered token can browse directories and read files without elevation.'
-    Write-Host 'All other grants will be removed. This can affect services. Inheritance from parents will be disabled.'
-    Write-Host 'New children inherit the directory rules. Existing objects outside the list are left alone.'
-    Write-Host 'Use a trusted copy. Repairing permissions cannot undo earlier changes to script contents.'
+    $permissionHelp = $null
+    if ($ForApproval -and (Test-CanPromptForPath)) {
+        Write-Host 'Why change these permissions?'
+        if ($Changes.State -ne 'Admin-only') {
+            Write-Host @'
+The owner or permissions shown above differ from the policy for this path.
+Only SYSTEM and local administrators should be able to change code here.
+If another user can modify an executable or replace a file or directory
+along this path, the next privileged task could run that user's code as
+SYSTEM or a Domain Admin.
+'@
+        } else {
+            Write-Host 'Access is already limited to SYSTEM and local administrators.'
+            Write-Host 'This change lets administrators browse and read without elevating.'
+        }
+        Write-Host ''
+        $description = $script:pathSecurityAst.GetHelpContent().Description
+        $section = '(?s)What permissions does a repair set\?.*?(?=When does the tool ask for approval\?)'
+        $permissionHelp = [regex]::Match($description, $section).Value.Trim()
+    }
+    if ($permissionHelp) {
+        Write-Host $permissionHelp
+        Write-Host ''
+    } else {
+        Write-Host 'BUILTIN\Administrators will own each listed object. Administrators and SYSTEM get Full Control.'
+        Write-Host 'A conditional Deny blocks ordinary interactive users before Interactive receives Read.'
+        Write-Host 'Administrators using a filtered token can browse directories and read files without elevation.'
+        Write-Host 'All other grants will be removed. This can affect services. Inheritance from parents will be disabled.'
+        Write-Host 'New children inherit the directory rules. Existing objects outside the list are left alone.'
+    }
+    Write-Host 'Use a trusted copy. Repairing permissions cannot undo earlier changes to file contents.'
 }
 
+# Use the help from the loaded copy, without reopening a potentially unsafe path.
+$script:pathSecurityAst = $MyInvocation.MyCommand.ScriptBlock.Ast
 if ($PSCmdlet.ParameterSetName -eq 'Target') {
     $paths = @(Get-GchPathScope $Path -Explicit)
 } else {

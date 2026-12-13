@@ -55,7 +55,7 @@ $aclTools = @('Test-PrivilegedProcess') + $aclPlan
 $repair = $directories + $aclTools + 'Repair-GchITDirectory'
 $mirroredScripts = [ordered]@{
   'Update-GetHealthCode.ps1' = $scheduledTasks + $aclTools + 'Assert-HealthScriptPath' + 'Repair-GchITDirectory'
-  'TestAndFix-PathSecurity.ps1' = $directories + $aclTools
+  'TestAndFix-PathSecurity.ps1' = $directories + $aclTools + 'Test-CanPromptForPath'
 }
 $targets = [ordered]@{}
 $mirrors = @{}
