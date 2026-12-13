@@ -30,9 +30,10 @@ refreshes existing files in `C:\IT\bin` after the initial download.
 
 Keep a trusted checkout of [GetComputerHealth](https://github.com/ndemou/GetComputerHealth)
 beside this repository. It owns `Update-GetHealthCode.ps1` and
-`TestAndFix-PathSecurity.ps1`. Edit shared functions in
+`TestAndFix-PathSecurity.ps1`. A `DO NOT EDIT HERE` comment above a function
+marks a generated copy. Edit the original in
 [release/common-functions.ps1](release/common-functions.ps1). See
-[DESIGN.md](DESIGN.md) for the sync direction and release checks.
+[Generated function markers](DESIGN.md#generated-function-markers) for an example.
 
 After changing a source, refresh the downloads and review both diffs.
 This replaces both mirrored scripts in full.

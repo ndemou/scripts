@@ -25,8 +25,10 @@ if (-not $GetComputerHealthRoot) {
   $GetComputerHealthRoot = Join-Path (Split-Path -Parent $root) 'GetComputerHealth'
 }
 $source = Join-Path $PSScriptRoot 'common-functions.ps1'
-$begin = '#region Generated from scripts/release/common-functions.ps1 - do not edit'
+$sourceLabel = 'scripts/release/common-functions.ps1'
+$begin = "#region Generated from $sourceLabel - do not edit"
 $end = '#endregion Generated functions'
+$functionMarker = "# DO NOT EDIT HERE - generated from $sourceLabel"
 
 function Get-TopLevelFunctions([string]$Text, [string]$Path) {
   $errors = $null
@@ -97,7 +99,7 @@ foreach ($path in $targets.Keys) {
   $newline = $start[0].Value.Substring($begin.Length)
   $definitions = foreach ($name in $targets[$path]) {
     if (-not $common.ContainsKey($name)) { throw "Missing $name in $source" }
-    $common[$name] -replace '\r?\n', $newline
+    $functionMarker + $newline + ($common[$name] -replace '\r?\n', $newline)
   }
   $block = $definitions -join ($newline + $newline)
   $prefix = $text.Substring(0, $start[0].Index + $start[0].Length)

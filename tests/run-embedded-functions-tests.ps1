@@ -50,6 +50,32 @@ try {
   & $sync -Check
   if ([IO.File]::ReadAllText($toolMirror) -cne [IO.File]::ReadAllText($tool)) { throw 'Incomplete path tool mirror' }
 
+  # Count actual definitions, including in files whose help contains a line starting with "function".
+  $marker = '# DO NOT EDIT HERE - generated from scripts/release/common-functions.ps1'
+  foreach ($file in Get-ChildItem -LiteralPath $fixture -Filter *.ps1 -Recurse) {
+    if ($file.DirectoryName -eq $release) { continue }
+    $lines = [IO.File]::ReadAllLines($file.FullName)
+    $begin = [array]::IndexOf($lines, '#region Generated from scripts/release/common-functions.ps1 - do not edit')
+    $end = [array]::IndexOf($lines, '#endregion Generated functions')
+    $ast = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$null)
+    $count = 0
+    foreach ($statement in $ast.EndBlock.Statements) {
+      if ($statement -isnot [Management.Automation.Language.FunctionDefinitionAst]) { continue }
+      $line = $statement.Extent.StartLineNumber - 1
+      if ($line -le $begin -or $line -ge $end) { continue }
+      if ($lines[$line - 1] -cne $marker) { throw "Missing marker above $($statement.Name) in $file" }
+      $count++
+    }
+    if (-not $count -or @($lines -ceq $marker).Count -ne $count) { throw "Unexpected marker count in $file" }
+  }
+
+  $marked = [IO.File]::ReadAllText($helper)
+  [IO.File]::WriteAllText($helper, $marked.Remove($marked.IndexOf($marker), $marker.Length))
+  Assert-SyncFails $helper
+  & $sync -Update
+  & $sync -Update
+  if ([IO.File]::ReadAllText($helper) -cne $marked) { throw 'Repeated sync changed the function markers' }
+
   # Check the whole file even when only the standalone entry point changes.
   $toolSource = [IO.File]::ReadAllText($tool) + "`n# new upstream behavior"
   [IO.File]::WriteAllText($tool, $toolSource)

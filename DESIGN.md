@@ -51,14 +51,34 @@ Keep the worker definitions in `Get-PathProtectionSource` in sync with
 the embedded dependencies. Upgrade the validators before using the
 maintenance tool on paths shared with older downloads.
 
-To add a consumer, register its required functions and dependencies in the
-sync tool and put these markers at the top level, before the first call.
-Keep comment-based help inside each shared function so it travels with it.
+## Generated function markers
+
+The outer region tells the sync tool which block to replace and lets
+editors fold the block. The comment immediately above each generated
+function points to its source, even when you jump straight to a definition.
 
 ```powershell
 #region Generated from scripts/release/common-functions.ps1 - do not edit
+# DO NOT EDIT HERE - generated from scripts/release/common-functions.ps1
+function Get-AdminReadDescriptor {
+    # ...
+}
+
+# DO NOT EDIT HERE - generated from scripts/release/common-functions.ps1
+function Test-AdminReadAcl {
+    # ...
+}
 #endregion Generated functions
 ```
+
+Edit shared functions in [release/common-functions.ps1](release/common-functions.ps1).
+Keep comment-based help inside the function. The sync tool adds the warning
+to each embedded copy. Running `-Check` detects missing, changed or duplicate
+warnings, and `-Update` regenerates the entire region.
+
+To add a consumer, register its functions and dependencies in the sync tool.
+Place the opening and closing region lines together at the top level before
+the first call, then run `-Update` to fill the empty region.
 
 ## Release checks
 

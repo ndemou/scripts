@@ -22,6 +22,7 @@ $BACKUPS_DIR = 'C:\it\temp'
 #  HELPER FUNCTIONS START
 #
 #region Generated from scripts/release/common-functions.ps1 - do not edit
+# DO NOT EDIT HERE - generated from scripts/release/common-functions.ps1
 function Get-AdminReadDescriptor {
     # IU gets read access only behind the matching conditional Deny. Windows
     # includes deny-only group SIDs in Member_of for a Deny ACE.
@@ -34,6 +35,7 @@ function Get-AdminReadDescriptor {
         'O:BAD:P(XD;;FRFX;;;IU;(!(Member_of {SID(BA)})))(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;IU)')
 }
 
+# DO NOT EDIT HERE - generated from scripts/release/common-functions.ps1
 function Test-AdminReadAcl {
     param([Security.AccessControl.RawSecurityDescriptor]$Descriptor, [switch]$Directory)
     $rules = $Descriptor.DiscretionaryAcl
@@ -53,6 +55,7 @@ function Test-AdminReadAcl {
     return $true
 }
 
+# DO NOT EDIT HERE - generated from scripts/release/common-functions.ps1
 function Format-FileAccessMask {
     param([int]$Mask, [switch]$Directory)
     # Generic access bits can survive on inherit-only ACEs such as CREATOR OWNER.
@@ -75,6 +78,7 @@ function Format-FileAccessMask {
     return $parts -join ', '
 }
 
+# DO NOT EDIT HERE - generated from scripts/release/common-functions.ps1
 function Test-ProtectedFilePath {
     <#
     .SYNOPSIS
@@ -263,6 +267,7 @@ public static class ProtectedFilePathNative {
     }
 }
 
+# DO NOT EDIT HERE - generated from scripts/release/common-functions.ps1
 function Assert-ProtectedFilePath {
     <#
     .SYNOPSIS
@@ -281,6 +286,7 @@ function Assert-ProtectedFilePath {
     }
 }
 
+# DO NOT EDIT HERE - generated from scripts/release/common-functions.ps1
 function New-ProtectedDirectory {
     <#
     .SYNOPSIS
@@ -362,6 +368,7 @@ public static class ProtectedDirectoryNative {
     }
 }
 
+# DO NOT EDIT HERE - generated from scripts/release/common-functions.ps1
 function Save-VerifiedScriptDownload {
     <#
     .SYNOPSIS
