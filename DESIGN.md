@@ -10,12 +10,14 @@ offline without a helper module or a second checkout.
 | --- | --- |
 | Shared function body, parameters or help | [release/common-functions.ps1](release/common-functions.ps1) |
 | Updater logic outside the generated region | [GetComputerHealth/Update-GetHealthCode.ps1](https://github.com/ndemou/GetComputerHealth/blob/main/Update-GetHealthCode.ps1) |
+| Path tool parameters, help and logic outside the generated region | [GetComputerHealth/TestAndFix-PathSecurity.ps1](https://github.com/ndemou/GetComputerHealth/blob/main/TestAndFix-PathSecurity.ps1) |
 | Script-specific logic in other downloads | The root script, outside the generated region |
 | Which functions a script embeds | [release/Sync-EmbeddedFunctions.ps1](release/Sync-EmbeddedFunctions.ps1) |
 
-The entire root copy of `Update-GetHealthCode.ps1` in this repository is a
-mirror. Move any local updater edits to GetComputerHealth **before** running
-`-Update`. No updater-specific edits flow back from the mirror.
+The root copies of `Update-GetHealthCode.ps1` and `TestAndFix-PathSecurity.ps1`
+are complete mirrors. Make script-specific changes in GetComputerHealth.
+Running `-Update` overwrites local edits to either mirror. Changes flow from
+GetComputerHealth to this repository in one direction.
 
 ## Refreshing downloads
 
@@ -29,13 +31,18 @@ From the `scripts` root run
 
 Both commands accept `-GetComputerHealthRoot <path>`. Review the changes in
 both repositories together. Commit the shared source alongside the refreshed
-downloads in `scripts` and the authoritative updater in GetComputerHealth.
+downloads in `scripts` and any changed originals in GetComputerHealth.
 
 The sync tool reads top-level function definitions with the PowerShell parser.
 It never invokes the scripts. It prepares the generated regions in the
 standalone scripts and the GetComputerHealth launcher, checker, updater,
-installer, `TestAndFix-PathSecurity.ps1` and version 9 migration. It then mirrors the updater and validates all
-targets before writing. A missing or duplicate region stops the update.
+installer, `TestAndFix-PathSecurity.ps1` and version 9 migration. It uses
+the refreshed scripts to prepare both complete mirrors in the same pass.
+A missing or duplicate region in a source stops the update before any writes.
+A missing mirror is recreated by `-Update`.
+
+Register a new whole-file mirror and its required functions in
+`$mirroredScripts` in the sync tool. The filename must match in both roots.
 
 `Test-ProtectedFilePath` accepts the specific conditional Interactive read
 policy defined by `Get-AdminReadDescriptor`. Keep the callback Deny first.
@@ -56,11 +63,12 @@ Keep comment-based help inside each shared function so it travels with it.
 ## Release checks
 
 - `release/Publish-NewRelease.ps1` runs the read-only check before tests or
-  index generation. It fails on drift in any region or the whole updater mirror.
+  index generation. It fails on drift in any region or either complete mirror.
 - GetComputerHealth's `scripts/release/New-GetComputerHealthRelease.ps1` runs
-  `-Check -UpdaterOnly` on all GetComputerHealth targets before bumping the version, even with
-  `-SkipTests`. The upstream release can proceed independently of publication
-  of the mirror. Pass `-ScriptsRepoRoot <path>` for another checkout location.
+  `-Check -UpdaterOnly` on all GetComputerHealth targets before bumping the
+  version, even with `-SkipTests`. This check skips both download mirrors so
+  either repository can publish independently. Pass `-ScriptsRepoRoot <path>`
+  for another checkout location.
 - Both checks use the local checkout contents. Select the revisions you intend
   to release first. A failed check leaves generated files alone for review.
 

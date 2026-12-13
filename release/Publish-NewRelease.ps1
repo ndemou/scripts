@@ -3,9 +3,9 @@
 Runs all local tests and rebuilds index.html when they pass.
 
 .DESCRIPTION
-This is the publish step for this repository's static script index, not a
-GitHub Release workflow. It checks generated regions and the updater mirror
-against the GetComputerHealth checkout, then runs every PowerShell test under
+This builds the repository's static script index locally. It checks
+generated regions and both complete script mirrors against the
+GetComputerHealth checkout, then runs every PowerShell test under
 .\tests\ and stops on the first failure. It also runs Python unittest
 discovery for tests\test_*.py. If all tests pass, it runs python
 .\release\build_index.py to regenerate index.html.

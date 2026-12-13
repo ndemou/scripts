@@ -12,6 +12,8 @@ $health = Join-Path $fixture 'GetComputerHealth'
 $sync = Join-Path $release 'Sync-EmbeddedFunctions.ps1'
 $original = Join-Path $health 'Update-GetHealthCode.ps1'
 $mirror = Join-Path $scripts 'Update-GetHealthCode.ps1'
+$tool = Join-Path $health 'TestAndFix-PathSecurity.ps1'
+$toolMirror = Join-Path $scripts 'TestAndFix-PathSecurity.ps1'
 $helper = Join-Path $scripts 'helpers-files.ps1'
 
 function Assert-SyncFails([string]$Message, [switch]$Update, [switch]$UpdaterOnly) {
@@ -35,14 +37,27 @@ try {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $scripts
   }
   Copy-Item -LiteralPath $mirror -Destination $original
+  Copy-Item -LiteralPath (Join-Path $root 'TestAndFix-PathSecurity.ps1') -Destination $tool
   $null = New-Item -ItemType Directory -Path (Join-Path $health 'disk-format-migrations')
-  foreach ($name in 'Get-ComputerHealth.ps1', 'TestAndFix-PathSecurity.ps1', 'Invoke-GetComputerHealth.ps1', 'install.ps1', 'disk-format-migrations\migrate-to-version-9.ps1') {
+  foreach ($name in 'Get-ComputerHealth.ps1', 'Invoke-GetComputerHealth.ps1', 'install.ps1', 'disk-format-migrations\migrate-to-version-9.ps1') {
     $target = Join-Path $health $name
     [IO.File]::WriteAllText($target, "#region Generated from scripts/release/common-functions.ps1 - do not edit`n#endregion Generated functions`n")
   }
   Assert-SyncFails 'Get-ComputerHealth.ps1' -UpdaterOnly
+  Assert-SyncFails $toolMirror
+  if (Test-Path -LiteralPath $toolMirror) { throw 'Check created a missing mirror' }
   & $sync -Update
   & $sync -Check
+  if ([IO.File]::ReadAllText($toolMirror) -cne [IO.File]::ReadAllText($tool)) { throw 'Incomplete path tool mirror' }
+
+  # Check the whole file even when only the standalone entry point changes.
+  $toolSource = [IO.File]::ReadAllText($tool) + "`n# new upstream behavior"
+  [IO.File]::WriteAllText($tool, $toolSource)
+  $localTool = [IO.File]::ReadAllText($toolMirror) + "`n# local edit"
+  [IO.File]::WriteAllText($toolMirror, $localTool)
+  & $sync -Check -UpdaterOnly
+  Assert-SyncFails $toolMirror
+  if ([IO.File]::ReadAllText($toolMirror) -cne $localTool) { throw 'Check modified the path tool' }
 
   # A local edit must never flow back into the authoritative file.
   $upstream = [IO.File]::ReadAllText($original) + "`r`n# upstream edit"
@@ -64,6 +79,10 @@ try {
   if ([IO.File]::ReadAllText($original) -cne $upstream.Replace('function Test-ProtectedFilePath {', "function Test-ProtectedFilePath { $tag")) {
     throw 'Unexpected changes to authoritative updater'
   }
+  $expectedTool = $toolSource.Replace('function Test-ProtectedFilePath {', "function Test-ProtectedFilePath { $tag")
+  if ([IO.File]::ReadAllText($tool) -cne $expectedTool -or [IO.File]::ReadAllText($toolMirror) -cne $expectedTool) {
+    throw 'Path tool did not mirror the upstream and shared edits in one pass'
+  }
   foreach ($file in Get-ChildItem -LiteralPath $scripts -Filter *.ps1) {
     if (-not [IO.File]::ReadAllText($file.FullName).Contains($tag)) { throw "Missed $file" }
   }
@@ -74,7 +93,9 @@ try {
   $broken = [IO.File]::ReadAllText($helper).Replace('#endregion Generated functions', '#endregion Generated functions (edited)')
   [IO.File]::WriteAllText($helper, $broken)
   [IO.File]::WriteAllText($mirror, $local)
+  [IO.File]::WriteAllText($toolMirror, $localTool)
   Assert-SyncFails 'Expected one generated region' -Update
+  if ([IO.File]::ReadAllText($toolMirror) -cne $localTool) { throw 'Changed the path tool before validating all regions' }
   if ([IO.File]::ReadAllText($mirror) -cne $local) { throw 'Changed the mirror before validating all regions' }
 }
 finally {

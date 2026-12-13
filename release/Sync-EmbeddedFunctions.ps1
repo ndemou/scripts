@@ -3,8 +3,8 @@
 Checks or refreshes the standalone scripts without executing their code.
 .DESCRIPTION
 Run -Check (the default) before publishing. Run -Update after editing
-common-functions.ps1 or the GetComputerHealth updater. This replaces the
-entire scripts copy of Update-GetHealthCode.ps1. See ../DESIGN.md.
+common-functions.ps1 or the corresponding GetComputerHealth sources.
+This replaces both standalone copies in scripts. See ../DESIGN.md.
 .PARAMETER GetComputerHealthRoot
 Path to the GetComputerHealth checkout. Defaults to a sibling of scripts.
 .PARAMETER UpdaterOnly
@@ -25,7 +25,6 @@ if (-not $GetComputerHealthRoot) {
   $GetComputerHealthRoot = Join-Path (Split-Path -Parent $root) 'GetComputerHealth'
 }
 $source = Join-Path $PSScriptRoot 'common-functions.ps1'
-$updater = 'Update-GetHealthCode.ps1'
 $begin = '#region Generated from scripts/release/common-functions.ps1 - do not edit'
 $end = '#endregion Generated functions'
 
@@ -51,19 +50,26 @@ $health = $assertions + 'Test-PrivilegedProcess' + 'Assert-HealthScriptPath'
 $menu = $pathCheck + 'Show-UnprotectedParentHelp' + 'Show-UnprotectedPathHelp' + 'Test-CanPromptForPath'
 $downloads = $directories + 'Save-VerifiedScriptDownload'
 $scheduledTasks = @('Quote-Win32Arg', 'Join-Win32CommandLine') + $directories + 'New-ScheduledTaskForPSScript'
-$targets = [ordered]@{}
-$upstreamPath = Join-Path $GetComputerHealthRoot $updater
-if (-not (Test-Path -LiteralPath $upstreamPath -PathType Leaf)) {
-  throw "Missing $upstreamPath. Use -GetComputerHealthRoot to select a GetComputerHealth checkout."
-}
-$authoritative = (Resolve-Path -LiteralPath $upstreamPath).ProviderPath
-$mirror = Join-Path $root $updater
-if ($authoritative -eq $mirror) { throw 'GetComputerHealthRoot must point to a separate checkout.' }
 $aclPlan = @('Initialize-GchAclNative','Get-GchAclState','Save-GchAclBackup','Invoke-PathSecurityPlan')
 $aclTools = @('Test-PrivilegedProcess') + $aclPlan
 $repair = $directories + $aclTools + 'Repair-GchITDirectory'
-$targets[$authoritative] = $scheduledTasks + $aclTools + 'Assert-HealthScriptPath' + 'Repair-GchITDirectory'
-$targets[(Join-Path $GetComputerHealthRoot 'TestAndFix-PathSecurity.ps1')] = $directories + $aclTools
+$mirroredScripts = [ordered]@{
+  'Update-GetHealthCode.ps1' = $scheduledTasks + $aclTools + 'Assert-HealthScriptPath' + 'Repair-GchITDirectory'
+  'TestAndFix-PathSecurity.ps1' = $directories + $aclTools
+}
+$targets = [ordered]@{}
+$mirrors = @{}
+foreach ($name in $mirroredScripts.Keys) {
+  $upstream = Join-Path $GetComputerHealthRoot $name
+  if (-not (Test-Path -LiteralPath $upstream -PathType Leaf)) {
+    throw "Missing $upstream. Use -GetComputerHealthRoot to select a GetComputerHealth checkout."
+  }
+  $path = (Resolve-Path -LiteralPath $upstream).ProviderPath
+  $mirror = Join-Path $root $name
+  if ($path -eq $mirror) { throw 'GetComputerHealthRoot must point to a separate checkout.' }
+  $targets[$path] = $mirroredScripts[$name]
+  if (-not $UpdaterOnly) { $mirrors[$path] = $mirror }
+}
 $targets[(Join-Path $GetComputerHealthRoot 'disk-format-migrations\migrate-to-version-9.ps1')] = $repair
 $targets[(Join-Path $GetComputerHealthRoot 'install.ps1')] = $repair
 $targets[(Join-Path $GetComputerHealthRoot 'Get-ComputerHealth.ps1')] = $health
@@ -101,14 +107,13 @@ foreach ($path in $targets.Keys) {
     if (-not $parsed.ContainsKey($name)) { throw "Expected top-level $name in $path" }
   }
   if (-not $expected.Equals($text)) { $changes[$path] = $expected }
-  if ($path -eq $authoritative) { $updaterText = $expected }
-}
-
-# Include pending upstream changes in the mirror on this same pass.
-if (-not $UpdaterOnly) {
-  if (-not [IO.File]::Exists($mirror) -or
-      -not [IO.File]::ReadAllText($mirror).Replace("`r`n", "`n").Equals($updaterText.Replace("`r`n", "`n"))) {
-    $changes[$mirror] = $updaterText
+  # Mirror the complete, refreshed script, including changes outside the region.
+  if ($mirrors.ContainsKey($path)) {
+    $mirror = $mirrors[$path]
+    if (-not [IO.File]::Exists($mirror) -or
+        -not [IO.File]::ReadAllText($mirror).Replace("`r`n", "`n").Equals($expected.Replace("`r`n", "`n"))) {
+      $changes[$mirror] = $expected
+    }
   }
 }
 

@@ -13,6 +13,7 @@ class BuildIndexTests(unittest.TestCase):
         }
 
         self.assertIn("WindowsUpdatesHelper.ps1", paths)
+        self.assertIn("TestAndFix-PathSecurity.ps1", paths)
         self.assertIn("helpers-text-files.ps1", paths)
         self.assertNotIn("release/Publish-NewRelease.ps1", paths)
         self.assertNotIn("release/common-functions.ps1", paths)

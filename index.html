@@ -18,7 +18,7 @@
           <p class="script-synopsis">Deletes selected junk files and directories from a copied disk tree, with conservative defaults and full WhatIf/Confirm support.</p>
         <details class="script-details">
           <summary>Read more</summary>
-          <p class="script-details-text">Clear-DiskJunk scans a target path and removes only the junk categories you explicitly allow.</p>
+          <p class="script-details-text">Clear-DiskJunk scans a target path and removes only the junk categories you explicitly allow.<br>It rejects roots containing reparse points, skips links during the scan and<br>leaves a whole candidate directory alone if it contains a link or cannot be inspected.</p>
           <p class="script-details-text">By default it runs in conservative mode and targets:<br>- browser-caches<br>- safe-temp-files</p>
           <p class="script-details-text">Conservative mode avoids deleting generic directory names such as cache, temp, log, or logs unless you explicitly include<br>DANGEROUS-broad-temp-cache-logs.</p>
           <p class="script-details-text">The function is designed for very large trees. It streams matches as they are found instead of accumulating all results in memory.<br>Use -PassThru to emit one result object per matched item. Without -PassThru it emits only a final summary object.</p>
@@ -94,16 +94,34 @@
           <summary>Read more</summary>
           <div class="function-panel">
           <div class="function-entry">
+            <p class="function-name"><strong>Get-AdminReadDescriptor</strong></p>
+            <p class="function-synopsis">A collection of helper functions for handling files</p>
+          </div>
+          <div class="function-entry">
+            <p class="function-name"><strong>Test-AdminReadAcl</strong></p>
+          </div>
+          <div class="function-entry">
+            <p class="function-name"><strong>Format-FileAccessMask</strong></p>
+          </div>
+          <div class="function-entry">
             <p class="function-name"><strong>Test-ProtectedFilePath</strong></p>
             <p class="function-synopsis">Checks that a local NTFS file and its ancestors are protected from untrusted changes.</p>
             <details class="script-details function-details">
               <summary>Read more</summary>
-              <p class="script-details-text">.PARAMETER Path<br>Absolute drive path to an existing file of any type.<br>.PARAMETER AdditionalTrustedSids<br>Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.<br>.PARAMETER FailureReason<br>Receives the reason for rejection.<br>.PARAMETER AclFailurePath<br>Receives the path with an untrusted owner or unsafe permissions.<br>.PARAMETER Directory<br>Check an existing directory and its ancestors instead of a file.</p>
+              <p class="script-details-text">.PARAMETER Path<br>Absolute drive path to an existing file of any type.<br>.PARAMETER AdditionalTrustedSids<br>Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.<br>.PARAMETER FailureReason<br>Receives the reason for rejection.<br>.PARAMETER AclFailurePath<br>Receives the path with an untrusted owner or unsafe permissions.<br>.PARAMETER Directory<br>Check an existing directory and its ancestors instead of a file.<br>.PARAMETER ForChildDirectory<br>Check the parent for a directory repair or exclusive creation. Only a<br>drive root has different rights in this role. Never validates the child.<br>.PARAMETER VerifiedPaths<br>Optional case-sensitive cache for one read-only pass on one computer.<br>Start empty and discard it after installing or replacing files.</p>
             </details>
           </div>
           <div class="function-entry">
+            <p class="function-name"><strong>Assert-ProtectedFilePath</strong></p>
+            <p class="function-synopsis">Stops before using a file or directory with an unsafe path.</p>
+          </div>
+          <div class="function-entry">
             <p class="function-name"><strong>New-ProtectedDirectory</strong></p>
-            <p class="function-synopsis">Creates missing directories with administrator and SYSTEM access only. Checks existing directories without changing their permissions.</p>
+            <p class="function-synopsis">Creates missing directories with administrator and SYSTEM access. Preserves filtered administrator browsing under a matching parent. Checks existing directories without changing their permissions.</p>
+          </div>
+          <div class="function-entry">
+            <p class="function-name"><strong>Save-VerifiedScriptDownload</strong></p>
+            <p class="function-synopsis">Checks a staged GitHub Pages download against the same file on the repository&#x27;s master branch over HTTPS. Both sources must agree.</p>
           </div>
           <div class="function-entry">
             <p class="function-name"><strong>Get-HardLinks</strong></p>
@@ -364,16 +382,29 @@
             </details>
           </div>
           <div class="function-entry">
+            <p class="function-name"><strong>Get-AdminReadDescriptor</strong></p>
+          </div>
+          <div class="function-entry">
+            <p class="function-name"><strong>Test-AdminReadAcl</strong></p>
+          </div>
+          <div class="function-entry">
+            <p class="function-name"><strong>Format-FileAccessMask</strong></p>
+          </div>
+          <div class="function-entry">
             <p class="function-name"><strong>Test-ProtectedFilePath</strong></p>
             <p class="function-synopsis">Checks that a local NTFS file and its ancestors are protected from untrusted changes.</p>
             <details class="script-details function-details">
               <summary>Read more</summary>
-              <p class="script-details-text">.PARAMETER Path<br>Absolute drive path to an existing file of any type.<br>.PARAMETER AdditionalTrustedSids<br>Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.<br>.PARAMETER FailureReason<br>Receives the reason for rejection.<br>.PARAMETER AclFailurePath<br>Receives the path with an untrusted owner or unsafe permissions.<br>.PARAMETER Directory<br>Check an existing directory and its ancestors instead of a file.</p>
+              <p class="script-details-text">.PARAMETER Path<br>Absolute drive path to an existing file of any type.<br>.PARAMETER AdditionalTrustedSids<br>Owners and writers to trust in addition to SYSTEM, Administrators and TrustedInstaller.<br>.PARAMETER FailureReason<br>Receives the reason for rejection.<br>.PARAMETER AclFailurePath<br>Receives the path with an untrusted owner or unsafe permissions.<br>.PARAMETER Directory<br>Check an existing directory and its ancestors instead of a file.<br>.PARAMETER ForChildDirectory<br>Check the parent for a directory repair or exclusive creation. Only a<br>drive root has different rights in this role. Never validates the child.<br>.PARAMETER VerifiedPaths<br>Optional case-sensitive cache for one read-only pass on one computer.<br>Start empty and discard it after installing or replacing files.</p>
             </details>
           </div>
           <div class="function-entry">
+            <p class="function-name"><strong>Assert-ProtectedFilePath</strong></p>
+            <p class="function-synopsis">Stops before using a file or directory with an unsafe path.</p>
+          </div>
+          <div class="function-entry">
             <p class="function-name"><strong>New-ProtectedDirectory</strong></p>
-            <p class="function-synopsis">Creates missing directories with administrator and SYSTEM access only. Checks existing directories without changing their permissions.</p>
+            <p class="function-synopsis">Creates missing directories with administrator and SYSTEM access. Preserves filtered administrator browsing under a matching parent. Checks existing directories without changing their permissions.</p>
           </div>
           <div class="function-entry">
             <p class="function-name"><strong>New-ScheduledTaskForPSScript</strong></p>
@@ -408,6 +439,9 @@
             </details>
           </div>
           <div class="function-entry">
+            <p class="function-name"><strong>Get-PathProtectionSource</strong></p>
+          </div>
+          <div class="function-entry">
             <p class="function-name"><strong>Invoke-DetachedScriptLocally</strong></p>
             <p class="function-synopsis">Runs a PowerShell script in the background as SYSTEM user.</p>
             <details class="script-details function-details">
@@ -415,11 +449,11 @@
               <p class="script-details-text">The script runs elevated as a scheduled task under the local SYSTEM account,<br>and does not depend on the current terminal staying open or the user staying<br>logged-in. Note: SYSTEM has very limited network access. In many environments,<br>it cannot access normal user-mapped drives, user profile locations, remote<br>file shares, SharePoint/OneDrive sync paths owned by a user, or network<br>resources that require the user&#x27;s credentials.</p>
               <p class="script-details-text">.PARAMETER ScriptPath<br>The local .ps1 file and its parent directories must be protected from untrusted changes.</p>
               <p class="script-details-text">.PARAMETER ArgumentList<br>Optional arguments to pass to the script.</p>
-              <p class="script-details-text">.PARAMETER LogPath<br>Optional path for redirected script output. If omitted, a log file is created<br>under the TEMP directory of the caller.</p>
+              <p class="script-details-text">.PARAMETER LogPath<br>Optional path for redirected script output. If omitted, a log file is created<br>under Program Files\TempForDetachedScripts\Logs.</p>
               <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>Invoke-DetachedScriptLocally -ScriptPath &#x27;C:\Scripts\Foo.ps1&#x27;</p>
               <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>Invoke-DetachedScriptLocally -ScriptPath &#x27;C:\Scripts\Foo.ps1&#x27; -ArgumentList &#x27;server01&#x27;, &#x27;full&#x27;</p>
               <p class="script-details-text">Runs the script as SYSTEM and passes two arguments.</p>
-              <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>Invoke-DetachedScriptLocally -ScriptPath &#x27;C:\Scripts\Foo.ps1&#x27; -LogPath &#x27;C:\Temp\Foo.log&#x27; -Verbose</p>
+              <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>Invoke-DetachedScriptLocally -ScriptPath &#x27;C:\Scripts\Foo.ps1&#x27; -LogPath &#x27;C:\IT\log\Foo.log&#x27; -Verbose</p>
               <p class="script-details-text">Runs the script as SYSTEM and writes verbose messages about cleanup of old idle<br>tasks.</p>
             </details>
           </div>
@@ -432,7 +466,7 @@
               <p class="script-details-text">If Computer refers to a remote machine, the script is copied if needed and then<br>started remotely through CIM/WMI using Win32_Process.Create. Again the script<br>does not depend on the current terminal staying open or the user staying<br>logged-in or even the controller-computer being powered-on. This method also<br>avoids leaving a disconnected PowerShell remoting session after execution<br>completes.</p>
               <p class="script-details-text">.PARAMETER Script<br>Path to a .ps1 script.</p>
               <p class="script-details-text">.PARAMETER ScriptBlock<br>For local execution, it is written to:<br>%ProgramFiles%\TempForDetachedScripts\Scripts</p>
-              <p class="script-details-text">For remote execution, it is written locally first, copied to the remote TEMP<br>directory (old generated remote temp scripts are cleaned up).</p>
+              <p class="script-details-text">For remote execution, it is written directly into the protected script folder on the target.</p>
               <p class="script-details-text">.PARAMETER LogFile<br>Optional log file path. For local execution, if omitted, a log file is created<br>under:<br>%ProgramFiles%\TempForDetachedScripts\Logs</p>
               <p class="script-details-text">For remote execution, if supplied, Start-Transcript is used on the remote host.</p>
               <p class="script-details-text"><span class="detail-directive">.OUTPUTS</span><br>For local execution, returns task information from Invoke-DetachedScriptLocally<br>plus ComputerName, Status, and ExecutionMode.</p>
@@ -729,8 +763,8 @@
           <p class="script-synopsis">Minimize copy-pasting and typing while using an LLM like Toula-the-fixer to troubleshoot issues.</p>
         <details class="script-details">
           <summary>Read more</summary>
-          <p class="script-details-text">HOW TO USE ME<br>Begin by opening a terminal and dot-sourcing this script. E.g.:</p>
-          <p class="script-details-text">$p=&quot;C:\IT\bin&quot;;$f=&quot;Start-Copy4Toula.ps1&quot;;mkdir $p -force &gt;$null<br>iwr -useb https://ndemou.github.io/scripts/$f -out $p\$f<br>. C:\IT\bin\Start-Copy4Toula.ps1</p>
+          <p class="script-details-text">HOW TO USE ME<br>Install a trusted copy under an administrator-protected directory.<br>Open a terminal and dot-source the script from there.</p>
+          <p class="script-details-text">. C:\IT\bin\Start-Copy4Toula.ps1</p>
           <p class="script-details-text">Then repeat these steps:<br>1. Copy code from the LLM<br>2. Run `q` in the terminal (it will execute the code _and_ copy back the results)<br>3. Go back to the LLM and paste the output.</p>
           <p class="script-details-text">If you run commands directly, or accidentally press ctrl-C you can<br>run `q -CopyOnly` to copy all output since the last time you run either `q`.</p>
           <p class="script-details-text">DETAILS<br>The script maintains two transcript files:<br>- `$env:TEMP\TTFtrans-$PID.full.txt` has the cumulative raw history of the full session.<br>- `$env:TEMP\TTFtrans-$PID.txt` has just the most recent chunk of output.</p>
@@ -752,7 +786,7 @@
           <p class="script-details-text">In monitor mode these switches may be used.<br>-MonitorVolumes:   Will also monitor IO stress of Volumes<br>-DontMonitorDisks: Will NOT monitor  IO stress of disks</p>
           <p class="script-details-text">In log analysis (invoked if you supply a -LogFile) it creates a<br>summary report based on the contents of the log file.</p>
           <p class="script-details-text">In log analysis mode these arguments may be used.<br>-Granularity<br>-LogsToIgnoreRegex</p>
-          <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>Download &amp; Setup to always run on startup<br>$dir=&quot;C:\IT\bin&quot;;$f=&quot;Test-ForCpuRamDiskStress.ps1&quot;<br>if (-not (test-path $dir\$f)) {<br>&quot;Downloading&quot;; mkdir $dir -force &gt;$null;iwr -useb https://ndemou.github.io/scripts/$f -out $dir\$f<br>if (-not (Get-ScheduledTask -TaskPath &#x27;\enLogic\&#x27; -TaskName &#x27;Execute Test-ForCpuRamDiskStress.ps1&#x27; -ErrorAction SilentlyContinue)) {<br>$dir=&quot;C:\IT\bin&quot;;$f=&quot;helpers-processes.ps1&quot;;mkdir $dir -force &gt;$null;iwr -useb https://ndemou.github.io/scripts/$f -out $dir\$f<br>. $dir\$f<br>&quot;Setting up scheduled task on startup&quot;<br>New-ScheduledTaskForPSScript -ScriptPath &#x27;C:\IT\bin\Test-ForCpuRamDiskStress.ps1&#x27; `<br>-ScheduleType Startup -TaskPath &#x27;\enLogic\&#x27; `<br>-ScriptArguments @(&#x27;-LogDir&#x27;,&#x27;c:\it\log&#x27;,&#x27;-LogBaseName&#x27;,&#x27;CpuRamDiskStress&#x27;)<br>&quot;Starting task&quot;<br>Start-ScheduledTask -TaskPath &#x27;\enLogic\&#x27; -TaskName &#x27;Execute Test-ForCpuRamDiskStress.ps1&#x27;<br>sleep 2<br>Get-ScheduledTask -TaskPath &#x27;\enLogic\&#x27; -TaskName &#x27;Execute Test-ForCpuRamDiskStress.ps1&#x27;</p>
+          <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>Setup to always run on startup. Run as administrator with trusted copies of<br>helpers-files.ps1 and helpers-processes.ps1 installed in a protected folder.<br>. &#x27;C:\Program Files\AdminTools\helpers-files.ps1&#x27;<br>$helper = &#x27;C:\Program Files\AdminTools\helpers-processes.ps1&#x27;<br>Assert-ProtectedFilePath $helper<br>. $helper<br>New-ProtectedDirectory &#x27;C:\IT\bin&#x27;<br>New-ProtectedDirectory &#x27;C:\IT\log&#x27;<br>$scriptFile = &#x27;C:\IT\bin\Test-ForCpuRamDiskStress.ps1&#x27;<br>if (-not (Test-Path -LiteralPath $scriptFile)) {<br>Save-VerifiedScriptDownload -Path $scriptFile<br>Assert-ProtectedFilePath $scriptFile<br>if (-not (Get-ScheduledTask -TaskPath &#x27;\enLogic\&#x27; -TaskName &#x27;Execute Test-ForCpuRamDiskStress.ps1&#x27; -ErrorAction SilentlyContinue)) {<br>&quot;Setting up scheduled task on startup&quot;<br>New-ScheduledTaskForPSScript -ScriptPath &#x27;C:\IT\bin\Test-ForCpuRamDiskStress.ps1&#x27; `<br>-ScheduleType Startup -TaskPath &#x27;\enLogic\&#x27; `<br>-ScriptArguments @(&#x27;-LogDir&#x27;,&#x27;c:\it\log&#x27;,&#x27;-LogBaseName&#x27;,&#x27;CpuRamDiskStress&#x27;)<br>&quot;Starting task&quot;<br>Start-ScheduledTask -TaskPath &#x27;\enLogic\&#x27; -TaskName &#x27;Execute Test-ForCpuRamDiskStress.ps1&#x27;<br>sleep 2<br>Get-ScheduledTask -TaskPath &#x27;\enLogic\&#x27; -TaskName &#x27;Execute Test-ForCpuRamDiskStress.ps1&#x27;</p>
           <p class="script-details-text">if (test-path C:\it\log\CpuRamDiskStress.*) {<br>&quot;Last 20 lines of latest log file&quot;<br>cat (ls C:\it\log\CpuRamDiskStress.*|sort -Property LastWriteTime|select -last 1) | select -last 20<br>} else { echo &quot;ERROR: No logs found: C:\it\log\CpuRamDiskStress.*&quot; }</p>
           <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>Get statistics for a particular date<br>&amp; $bin\Test-ForCpuRamDiskStress.ps1 -Granularity 10m -LogFile C:\it\log\CpuRamDiskStress.2026-01-14.log</p>
           <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>If you want to run only once:<br>&amp; C:\IT\bin\Test-ForCpuRamDiskStress.ps1 -LogDir c:\it\log -LogBaseName &#x27;CpuRamDiskStress&#x27;</p>
@@ -779,6 +813,17 @@
           <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>.\Test-WorkstationDomainConnectivity.ps1</p>
           <p class="script-details-text"><span class="detail-directive">.EXAMPLE</span><br>.\Test-WorkstationDomainConnectivity.ps1 -IncludeOptionalPorts</p>
           <p class="script-details-text"><span class="detail-directive">.NOTES</span><br>Compatible with Windows PowerShell 5.1. Run elevated for the broadest coverage.<br>The script writes only color-coded console messages and returns no objects.<br>Passwords, packet contents, and historical event logs are never collected.</p>
+        </details>
+      </li>
+      <li class="script-item">
+        <div class="script-header">
+          <a class="script-link" href="TestAndFix-PathSecurity.ps1">TestAndFix-PathSecurity.ps1</a>
+          <button class="copy-button" data-copy="$dir=&quot;C:\IT\bin&quot;;$f=&quot;TestAndFix-PathSecurity.ps1&quot;;mkdir $dir -force &gt;$null;iwr -useb https://ndemou.github.io/scripts/$f -out $dir\$f" title="Copy download command for TestAndFix-PathSecurity.ps1" aria-label="Copy download command for TestAndFix-PathSecurity.ps1"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 2.75A1.75 1.75 0 0 1 6.75 1h5.5A1.75 1.75 0 0 1 14 2.75v6.5A1.75 1.75 0 0 1 12.25 11h-5.5A1.75 1.75 0 0 1 5 9.25zm1.75-.25a.25.25 0 0 0-.25.25v6.5c0 .138.112.25.25.25h5.5a.25.25 0 0 0 .25-.25v-6.5a.25.25 0 0 0-.25-.25z"></path><path d="M2 5.75C2 4.784 2.784 4 3.75 4h.5a.75.75 0 0 1 0 1.5h-.5a.25.25 0 0 0-.25.25v6.5c0 .138.112.25.25.25h5.5a.25.25 0 0 0 .25-.25v-.5a.75.75 0 0 1 1.5 0v.5A1.75 1.75 0 0 1 9.25 14h-5.5A1.75 1.75 0 0 1 2 12.25z"></path></svg>          </button>
+        </div>
+          <p class="script-synopsis">Checks and secures a local path for administrators and SYSTEM.</p>
+        <details class="script-details">
+          <summary>Read more</summary>
+          <p class="script-details-text">Without parameters, check the installed script and its ancestors. Only the<br>dedicated administration tree or installation components may be repaired.<br>Exact strict v9 permissions on this default path are upgraded automatically.<br>Other repairs show the plan and ask for approval. Use a trusted copy in an<br>elevated Windows PowerShell session to apply changes.<br>.PARAMETER Path<br>Existing absolute local path. Ancestors are verified and left untouched.<br>.PARAMETER Recurse<br>Include every existing object below the specified directory. Reject links.<br>.PARAMETER AutoFix<br>Apply the administrator policy without questions, after a complete preflight.<br>.PARAMETER WhatIf<br>Display the plan without writing a backup or changing permissions.<br><span class="detail-directive">.EXAMPLE</span><br>.\TestAndFix-PathSecurity.ps1<br><span class="detail-directive">.EXAMPLE</span><br>.\TestAndFix-PathSecurity.ps1 -Recurse -Path C:\IT -WhatIf<br><span class="detail-directive">.EXAMPLE</span><br>.\TestAndFix-PathSecurity.ps1 -AutoFix -Recurse -Path C:\IT</p>
         </details>
       </li>
       <li class="script-item">
@@ -907,7 +952,7 @@
       Source repository:
       <a href="https://github.com/ndemou/scripts">github.com/ndemou/scripts</a>
     </p>
-    <p class="footer">Last updated at 2026-12-12 10:37 UTC</p>
+    <p class="footer">Last updated at 2026-12-13 02:03 UTC</p>
   </main>
   <script>
     document.addEventListener("click", async (event) => {
